@@ -216,9 +216,17 @@ static void run_quality_ablation(const char* title, bool add_outliers, bool caus
     // 6. FP8 QK (+ K-Smooth + H128 Hadamard) + BlockScaled FP8 V
     sage_prep_q<QKQuantMode::FP8, 128>(dQ, dQq, dsQ, B, Hq, S);
     sage_prep_k<QKQuantMode::FP8, 128, true>(dK, dMeanK, dKq, dsK, B, Hkv, S);
-    if (causal) sage_attention_d128<QKQuantMode::FP8, true>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
-    else        sage_attention_d128<QKQuantMode::FP8, false>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
+    if (causal) sage_attention_d128<QKQuantMode::FP8, true, true>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
+    else        sage_attention_d128<QKQuantMode::FP8, false, true>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
     show("6. FP8  QK (+ K-Smooth + H128) + BlockScaled FP8 V");
+
+    // 7. INT8 QK (+ K-Smooth + H128) + Per-Channel FP8 V (SageAttn-2 Turbo Direct-WMMA!)
+    sage_prep_q<QKQuantMode::INT8, 128>(dQ, dQq, dsQ, B, Hq, S);
+    sage_prep_k<QKQuantMode::INT8, 128, true>(dK, dMeanK, dKq, dsK, B, Hkv, S);
+    sage_prep_v_perchannel_fp8(dV, dVq, dsV, B, Hkv, S);
+    if (causal) sage_attention_d128<QKQuantMode::INT8, true, false>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
+    else        sage_attention_d128<QKQuantMode::INT8, false, false>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
+    show("7. INT8 QK (+ K-Smooth + H128) + PerCh FP8 V Turbo");
 
     printf("\n");
     HIP_CHECK(hipFree(dQ)); HIP_CHECK(hipFree(dK)); HIP_CHECK(hipFree(dV)); HIP_CHECK(hipFree(dO));
@@ -256,28 +264,26 @@ static void run_speed_bench(const char* name, int Hq, int Hkv, int S, bool causa
     sage_prep_k<QKQuantMode::INT8, 128, true>(dK, dMeanK, dKq, dsK, B, Hkv, S);
     sage_prep_v_blockscaled_fp8(dV, dVq, dsV, B, Hkv, S);
 
-    double i8_core_ms = bench_ms([&]{
-        if (causal) sage_attention_d128<QKQuantMode::INT8, true>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
-        else        sage_attention_d128<QKQuantMode::INT8, false>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
+    double i8_blk_ms = bench_ms([&]{
+        if (causal) sage_attention_d128<QKQuantMode::INT8, true, true>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
+        else        sage_attention_d128<QKQuantMode::INT8, false, true>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
     });
-    double i8_e2e_ms = bench_ms([&]{
-        sage_prep_q<QKQuantMode::INT8, 128>(dQ, dQq, dsQ, B, Hq, S);
-        sage_prep_k<QKQuantMode::INT8, 128, true>(dK, dMeanK, dKq, dsK, B, Hkv, S);
-        sage_prep_v_blockscaled_fp8(dV, dVq, dsV, B, Hkv, S);
-        if (causal) sage_attention_d128<QKQuantMode::INT8, true>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
-        else        sage_attention_d128<QKQuantMode::INT8, false>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
+    sage_prep_v_perchannel_fp8(dV, dVq, dsV, B, Hkv, S);
+    double i8_pch_ms = bench_ms([&]{
+        if (causal) sage_attention_d128<QKQuantMode::INT8, true, false>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
+        else        sage_attention_d128<QKQuantMode::INT8, false, false>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
     });
-    double fp8_core_ms = bench_ms([&]{
-        if (causal) sage_attention_d128<QKQuantMode::FP8, true>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
-        else        sage_attention_d128<QKQuantMode::FP8, false>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
+    double fp8_pch_ms = bench_ms([&]{
+        if (causal) sage_attention_d128<QKQuantMode::FP8, true, false>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
+        else        sage_attention_d128<QKQuantMode::FP8, false, false>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
     });
 
-    printf("  %-28s | BF16=%6.3f ms (%5.1fT) | INT8+FP8 Core=%6.3f ms (%5.1fT, %4.2fx) | E2E=%6.3f ms (%4.2fx) | FP8+FP8=%6.3f ms (%5.1fT)\n",
+    printf("  %-26s | BF16=%5.2fms (%4.1fT) | INT8+BlkV=%5.2fms (%4.1fT, %4.2fx) | INT8+PerChV=%5.2fms (%5.1fT, %4.2fx) | FP8+PerChV=%5.2fms (%5.1fT)\n",
            name,
            bf16_ms, flops / (bf16_ms * 1e9),
-           i8_core_ms, flops / (i8_core_ms * 1e9), bf16_ms / i8_core_ms,
-           i8_e2e_ms, bf16_ms / i8_e2e_ms,
-           fp8_core_ms, flops / (fp8_core_ms * 1e9));
+           i8_blk_ms, flops / (i8_blk_ms * 1e9), bf16_ms / i8_blk_ms,
+           i8_pch_ms, flops / (i8_pch_ms * 1e9), bf16_ms / i8_pch_ms,
+           fp8_pch_ms, flops / (fp8_pch_ms * 1e9));
 
     HIP_CHECK(hipFree(dQ)); HIP_CHECK(hipFree(dK)); HIP_CHECK(hipFree(dV)); HIP_CHECK(hipFree(dO));
     HIP_CHECK(hipFree(dQq)); HIP_CHECK(hipFree(dKq)); HIP_CHECK(hipFree(dVq));
@@ -305,6 +311,8 @@ int main() {
     run_speed_bench("Causal H32:8   S=2048 (LLM)",  32,  8, 2048, true);
     run_speed_bench("Bidir  H24:24  S=4096 (Vid)",  24, 24, 4096, false);
     run_speed_bench("Causal H32:8   S=4096 (LLM)",  32,  8, 4096, true);
+    run_speed_bench("Bidir  H24:24  S=8192 (Vid)",  24, 24, 8192, false);
+    run_speed_bench("Causal H32:8   S=8192 (LLM)",  32,  8, 8192, true);
     printf("====================================================================================================\n");
     return 0;
 }
