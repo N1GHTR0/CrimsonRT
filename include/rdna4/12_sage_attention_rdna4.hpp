@@ -187,14 +187,13 @@ void sage_attn_d128_kernel(
     int B, int Hq, int Hkv, int Sq, int Skv, float sm_scale) {
 
     constexpr int Br = 128, Bc = 64, D = 128;
-    // Total LDS: sK (8KB) + sVt (9.2KB) + sP (9.2KB) + scales (1.8KB) = 28.4KB -> 2x 8-wave CTAs/WGP!
+    // Total LDS: sK (8KB) + sVt (9.2KB) + sP (9.2KB) + sQ_sc/sK_sc/sV_sc (1.3KB) = 27.9KB -> OCC=8!
     __shared__ v4u     sK[Bc][8];      // 8,192 B (DPP repacked, XOR swizzled!)
-    __shared__ uint8_t sVt[D][72];     // 9,216 B (8B aligned per row, <=192 VGPRs -> OCC=8!)
-    __shared__ uint8_t sP[Br][72];     // 9,216 B (8B aligned per row)
+    __shared__ uint8_t sVt[D][72];     // 9,216 B (8B aligned per row)
+    __shared__ uint8_t sP[Br][72];     // 9,216 B (8B aligned per row, const P*448 scale!)
     __shared__ float   sQ_sc[Br];      // 512 B (pre-multiplied by sm_scale * log2(e))
-    __shared__ float   sP_sc[Br];      // 512 B (dynamic per-row 1x64 FP8 P scale)
     __shared__ float   sK_sc[Bc];      // 256 B
-    __shared__ float   sV_sc[D];       // 512 B
+    __shared__ float   sV_sc[D];       // 512 B (pre-multiplied by 1/448!)
 
     int tid  = threadIdx.x;
     int wid  = tid >> 5;   // 0..7 -> owns 16 Q-rows [bm + wid*16 .. bm + wid*16 + 15]
@@ -306,12 +305,10 @@ void sage_attn_d128_kernel(
                     l_prev[r] += sage_hw16_sum(p0 + p1 + p2 + p3);
                     m_prev[r]  = m_new;
 
-                    float pmax = sage_hw16_max(fmaxf(fmaxf(p0, p1), fmaxf(p2, p3)));
-                    float inv_p = (pmax > 0.0f) ? (448.0f / pmax) : 0.0f;
-                    if (idx == 0) sP_sc[prow] = (pmax > 0.0f) ? (pmax * (1.0f / 448.0f)) : 0.0f;
-
-                    uint16_t pk01 = f32x2_to_e4m3x2_rn(p0 * inv_p, p1 * inv_p);
-                    uint16_t pk23 = f32x2_to_e4m3x2_rn(p2 * inv_p, p3 * inv_p);
+                    // SageAttention-2 constant P*448.0f FP8 scale (1/448 folded into sV_sc once/block!):
+                    // Eliminates 32 __shfl_xor + 64 ds_load_b32 + 64 v_mul_f32 per KV block!
+                    uint16_t pk01 = f32x2_to_e4m3x2_rn(p0 * 448.0f, p1 * 448.0f);
+                    uint16_t pk23 = f32x2_to_e4m3x2_rn(p2 * 448.0f, p3 * 448.0f);
                     sP[prow][idx]      = (uint8_t)(pk01 & 0xFFu);
                     sP[prow][16 + idx] = (uint8_t)(pk01 >> 8);
                     sP[prow][32 + idx] = (uint8_t)(pk23 & 0xFFu);
@@ -362,7 +359,7 @@ void sage_attn_d128_kernel(
             uint64_t v1 = *reinterpret_cast<const uint64_t*>(V_head + (size_t)min(bc + vr4 + 1, Skv - 1) * D + vc8);
             uint64_t v2 = *reinterpret_cast<const uint64_t*>(V_head + (size_t)min(bc + vr4 + 2, Skv - 1) * D + vc8);
             uint64_t v3 = *reinterpret_cast<const uint64_t*>(V_head + (size_t)min(bc + vr4 + 3, Skv - 1) * D + vc8);
-            if (tid < D) sV_sc[tid] = sV_head[(size_t)kv_blk * D + tid];
+            if (tid < D) sV_sc[tid] = sV_head[(size_t)kv_blk * D + tid] * (1.0f / 448.0f);
             uint8_t b0[8], b1[8], b2[8], b3[8];
             __builtin_memcpy(b0, &v0, 8); __builtin_memcpy(b1, &v1, 8);
             __builtin_memcpy(b2, &v2, 8); __builtin_memcpy(b3, &v3, 8);
@@ -398,7 +395,7 @@ void sage_attn_d128_kernel(
                 float sv = sV_sc[d * 16 + idx];
                 #pragma unroll
                 for (int r = 0; r < 8; r++) {
-                    accO[d][r] = fmaf(pv[r], sP_sc[wid * 16 + half * 8 + r] * sv, accO[d][r]);
+                    accO[d][r] = fmaf(pv[r], sv, accO[d][r]);
                 }
             }
         }

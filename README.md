@@ -2,7 +2,7 @@
 
 [![Architecture](https://img.shields.io/badge/AMD-RDNA%204%20(gfx1200%20%2F%20gfx1201)-red)]()
 [![ROCm](https://img.shields.io/badge/ROCm-7.1%2B%20%2F%20HIP%20C%2B%2B17-blue)]()
-[![Zero Spill](https://img.shields.io/badge/VGPR%20Spills-0%20%2F%20133%20Kernels-brightgreen)]()
+[![Zero Spill](https://img.shields.io/badge/VGPR%20Spills-0%20%2F%20162%20Kernels-brightgreen)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 A **header-only**, **100% zero-VGPR-spill** HIP/ROCm kernel library built specifically for **AMD RDNA 4 GPUs** (Radeon RX 9060 XT `gfx1200`, RX 9070 / 9070 XT `gfx1201`).
@@ -44,12 +44,16 @@ rdna4_kernels/
 │   ├── 09_moe_router_topk_softmax.hpp        # [L09] 4-in-1 MoE Router GEMM + Softmax/Sigmoid + Wave32 Top-K + Renorm (E=128/256)
 │   ├── 10_moe_grouped_expert_swiglu.hpp      # [L10] Single-Launch Grouped MoE Expert Dual-GEMM SwiGLU + FWHT + Dynamic Quant
 │   ├── 11_flash_attention_rdna4.hpp          # [L11] Native RDNA 4 Register-Q Pipelined WMMA FlashAttention-2 (D=128, GQA/Causal)
-│   └── 12_sage_attention_rdna4.hpp           # [L12] Native RDNA 4 SageAttention-2++ (INT8/FP8 QK + K-Smooth + H128 + 64x1 FP8 V)
+│   ├── 12_sage_attention_rdna4.hpp           # [L12] Native RDNA 4 SageAttention-2++ (INT8/FP8 QK + K-Smooth + H128 + 64x1 FP8 V)
+│   ├── 13_gemm_qkv_sage_prep.hpp             # [L13] 7-in-1 QKV + QK-RMSNorm + RoPE + H128 + INT8 Q/K + 64x1 FP8 V + BHSD Layout
+│   └── 14_flash_decoding_splitkv.hpp         # [L14] GQA-Shared Split-KV FlashDecoding (BF16 & INT8-K/FP8-V KV-Cache, Sq=1)
 ├── benchmarks/
 │   ├── bench_all_fusions.cpp                 # Verification + Fused-vs-Unfused benchmarks for L01–L06 (18 tests)
 │   ├── bench_advanced_fusions.cpp            # Verification + Fused-vs-Unfused benchmarks for L07–L11 (13 tests)
 │   ├── bench_quant_accuracy.cpp              # Exact FP32 ground-truth accuracy: BF16 vs DeepGEMM FP8 vs NVFP4
-│   └── bench_sage_attention.cpp              # SageAttention-2++ quality ablation (K-Smooth/Hadamard) & speed vs BF16 FA2
+│   ├── bench_sage_attention.cpp              # SageAttention-2++ quality ablation (K-Smooth/Hadamard) & speed vs BF16 FA2
+│   ├── bench_qkv_sage_e2e.cpp                # End-to-End Attention Block: [L13 7-in-1 -> L12 SageAttn] vs BF16-FA2
+│   └── bench_flash_decoding.cpp              # GQA-Shared Split-KV FlashDecoding (4K..32K context, BF16 vs INT8/FP8 KV)
 ├── CMakeLists.txt
 ├── LICENSE
 └── README.md
@@ -120,14 +124,31 @@ rdna4_kernels/
 
 *(K-Smooth + `H128` Hadamard boosts INT8 QK by **+12.2 dB** over plain INT8 and **+19.6 dB** over plain FP8, matching BF16 quality while cutting `MaxAbsErr` on Bidir from `0.883` → `0.758`!)*
 
-#### Speed Benchmark vs BF16 FlashAttention-2 (`0` VGPR Spills, `Br=128, Bc=64, D=128`)
+#### Speed Benchmark vs BF16 FlashAttention-2 (`0` VGPR Spills, Const `P*448` Scale, `Br=128, Bc=64, D=128`)
 
 | Config | BF16 FA2 | Sage INT8+FP8 Core | Speedup vs FA2 | Sage INT8+FP8 E2E (w/ Prep) | FP8+FP8 Core |
 |---|---:|---:|---:|---:|---:|
-| **Bidir `H24:24, S=2048` (DiT)** | `3.54 ms (14.5 T)` | **`1.85 ms (27.9 T)`** | **`1.92×`** | `2.29 ms (1.55×)` | `1.68 ms (30.8 T)` |
-| **Causal `H32:8, S=2048` (LLM GQA)** | `2.54 ms (13.5 T)` | **`1.35 ms (25.5 T)`** | **`1.88×`** | `1.63 ms (1.56×)` | `1.24 ms (27.8 T)` |
-| **Bidir `H24:24, S=4096` (Video DiT)** | `9.04 ms (22.8 T)` | **`4.63 ms (44.6 T)`** | **`1.95×`** | `5.51 ms (1.64×)` | `4.63 ms (44.5 T)` |
-| **Causal `H32:8, S=4096` (LLM Prefill)** | `7.03 ms (19.5 T)` | **`3.81 ms (36.1 T)`** | **`1.85×`** | `4.54 ms (1.55×)` | `3.74 ms (36.7 T)` |
+| **Bidir `H24:24, S=2048` (DiT)** | `3.42 ms (15.1 T)` | **`1.56 ms (33.0 T)`** | **`2.19×`** | `2.03 ms (1.69×)` | `1.43 ms (36.2 T)` |
+| **Causal `H32:8, S=2048` (LLM GQA)** | `2.55 ms (13.5 T)` | **`1.12 ms (30.7 T)`** | **`2.28×`** *(**4.74×** vs Unfused)* | `1.46 ms (1.74×)` | `1.06 ms (32.4 T)` |
+| **Bidir `H24:24, S=4096` (Video DiT)** | `9.31 ms (22.1 T)` | **`3.94 ms (52.4 T)`** | **`2.37×`** *(**3.34×** vs Unfused)* | `4.81 ms (1.94×)` | `3.89 ms (53.0 T)` |
+| **Causal `H32:8, S=4096` (LLM Prefill)** | `7.06 ms (19.5 T)` | **`3.15 ms (43.7 T)`** | **`2.24×`** | `3.92 ms (1.80×)` | `3.10 ms (44.4 T)` |
+
+### 5. End-to-End Attention Block (`L13 7-in-1 QKV-SagePrep → L12 SageAttention-2++`, `0.000 ms` Prep!)
+
+| Attention Block (`QKV + Norm + RoPE + BHSD + Attention`) | BF16-FA2 Pipeline | Unfused SagePrep + L12 | **L13 (7-in-1) + L12** | Speedup vs BF16-FA2 | L13 Throughput |
+|---|---:|---:|---:|---:|---:|
+| **DiT Bidir `H24:24, S=4096, K=3072`** | `15.10 ms` | `6.99 ms` | **`6.33 ms`** | **`2.39×`** | **`108.4 TFLOPS`** |
+| **LLM Causal `H32:8, S=4096, K=4096`** | `13.67 ms` | `5.60 ms` | **`5.33 ms`** | **`2.57×`** | **`100.0 TFLOPS`** |
+| **DiT Bidir `H24:24, S=2048, K=3072`** | `4.23 ms` | `2.53 ms` | **`2.10 ms`** | **`2.01×`** | **`111.5 TFLOPS`** |
+| **LLM Causal `H32:8, S=2048, K=4096`** | `5.46 ms` | `2.17 ms` | **`1.93 ms`** | **`2.83×`** | **`105.2 TFLOPS`** |
+
+### 6. L14 GQA-Shared Split-KV FlashDecoding (`Sq = 1`, `0` VGPR Spills)
+
+| Decode Scenario (`D = 128`) | Naive Decode | Split-KV BF16 (`GB/s`) | Split-KV Sage INT8-K/FP8-V (2× Less VRAM) | Speedup vs Naive |
+|---|---:|---:|---:|---:|
+| **Qwen4/Ink2 `B=1, GQA 32:8, S=16K`** | `5.849 ms` | `0.248 ms (270.7 GB/s)` | **`0.208 ms`** (`161.5 GB/s`) | **`28.2×`** |
+| **Qwen4/Ink2 `B=1, GQA 32:8, S=32K`** | `13.046 ms` | `0.523 ms (256.6 GB/s)` | **`0.397 ms`** (`169.1 GB/s`) | **`32.9×`** |
+| **Batch=4 `B=4, GQA 32:8, S=8K`** | `2.863 ms` | `0.513 ms (261.4 GB/s)` | **`0.390 ms`** (`172.2 GB/s`) | **`7.35×`** |
 
 ---
 
