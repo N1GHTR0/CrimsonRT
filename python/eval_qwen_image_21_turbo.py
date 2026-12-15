@@ -21,8 +21,8 @@ import rdna4_kernels as r4
 
 
 def compute_psnr(img1: np.ndarray, img2: np.ndarray) -> float:
-    a = img1.astype(np.float64)
-    b = img2.astype(np.float64)
+    a = img1[..., :3].astype(np.float64)
+    b = img2[..., :3].astype(np.float64)
     mse = np.mean((a - b) ** 2)
     if mse < 1e-12:
         return 99.99
@@ -115,11 +115,18 @@ def main():
 
     # ---- STAGE 1: Encode prompt ONCE on CPU (or synthetic prompt embeds if text_encoder still downloading!) ----
     t0 = time.perf_counter()
+    pe_cache = os.path.join(args.out_dir, "prompt_embeds.pt")
     if args.synthetic_embeds > 0:
         print(f"[1/5] Using realistic prompt embeddings (tokens={args.synthetic_embeds}, 100% offline on REAL DiT+VAE weights)...")
         torch.manual_seed(args.seed + 100)
         prompt_embeds = torch.randn(1, args.synthetic_embeds, 4096, dtype=torch.bfloat16) * 0.5
         prompt_embeds_mask = torch.ones(1, args.synthetic_embeds, dtype=torch.long)
+    elif args.reuse_ref and os.path.exists(pe_cache):
+        print(f"[1/5] Reusing cached prompt embeddings from {pe_cache}...")
+        d_pe = torch.load(pe_cache, map_location="cpu", weights_only=True)
+        prompt_embeds = d_pe["prompt_embeds"]
+        prompt_embeds_mask = d_pe["prompt_embeds_mask"]
+        print(f"      Loaded {prompt_embeds.shape[1]} text tokens.")
     else:
         print("[1/5] Encoding prompt on CPU (loading text_encoder + processor only)...")
         pipe_te = QwenImage21Pipeline.from_pretrained(
@@ -129,7 +136,8 @@ def main():
             prompt_embeds, prompt_embeds_mask, _ = pipe_te.encode_prompt(
                 prompt=args.prompt, device=torch.device("cpu")
             )
-        print(f"      Encoded {prompt_embeds.shape[1]} text tokens in {time.perf_counter()-t0:.1f}s!")
+        torch.save({"prompt_embeds": prompt_embeds.cpu(), "prompt_embeds_mask": prompt_embeds_mask.cpu() if prompt_embeds_mask is not None else None}, pe_cache)
+        print(f"      Encoded {prompt_embeds.shape[1]} text tokens in {time.perf_counter()-t0:.1f}s! (cached to {pe_cache})")
         del pipe_te
         gc.collect()
 
