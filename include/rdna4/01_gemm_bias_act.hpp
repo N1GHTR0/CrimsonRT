@@ -543,6 +543,140 @@ void nvfp4_128x256x32_epilogue_kernel(const uint8_t* __restrict__ A,
     epilogue(acc, bm + wm, bn + wn, half, idx, M, N);
 }
 
+// Reusable zero-spill DeepGEMM 1x128 x 128x128 Block-Scaled FP8 (128x128x64 dbl, 8w, 32.5KB LDS, 0 spill -> ~100+ TFLOPS!)
+template <int GROUP_M, typename EpilogueFn>
+__global__ __launch_bounds__(256, 3)
+void deepgemm_128x128x64_epilogue_kernel(const uint8_t* __restrict__ A,
+                                         const uint8_t* __restrict__ B,
+                                         const float* __restrict__ scaleA, // [K/128, M]
+                                         const float* __restrict__ scaleB, // [ceil(N/128), K/128]
+                                         int M, int N, int K,
+                                         EpilogueFn epilogue) {
+    constexpr int BM = 128, BN = 128;
+    __shared__ v4u   sA[2][BM][4];
+    __shared__ v4u   sB[2][BN][4];
+    __shared__ float sSA[BM];
+
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, half = lane >> 4, idx = lane & 15;
+    int gm = (M + BM - 1) / BM, gn = (N + BN - 1) / BN;
+    int tm, tn; cta_swizzle_snake(gm, gn, GROUP_M, tm, tn);
+    int bm = tm * BM, bn = tn * BN;
+
+    int wm = (wid >> 1) * 32, wn = (wid & 1) * 64;
+    v8f acc[2][4];
+    #pragma unroll
+    for (int i = 0; i < 2; i++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++) acc[i][j] = {0,0,0,0,0,0,0,0};
+
+    int lrow0 = tid >> 2, lchk = tid & 3, is_odd = lchk & 1;
+    int swz0 = lchk ^ ((lrow0 >> 1) & 3);
+    int swz1 = lchk ^ (((lrow0 + 64) >> 1) & 3);
+
+    const v4u* gA0 = reinterpret_cast<const v4u*>(A + (size_t)min(bm + lrow0,      M - 1) * K) + lchk;
+    const v4u* gA1 = reinterpret_cast<const v4u*>(A + (size_t)min(bm + lrow0 + 64, M - 1) * K) + lchk;
+    const v4u* gB0 = reinterpret_cast<const v4u*>(B + (size_t)min(bn + lrow0,      N - 1) * K) + lchk;
+    const v4u* gB1 = reinterpret_cast<const v4u*>(B + (size_t)min(bn + lrow0 + 64, N - 1) * K) + lchk;
+
+    int num_kb = K >> 7;
+    const float* gSB = scaleB + (size_t)tn * num_kb;
+
+    {
+        v4u rA0 = gA0[0], rA1 = gA1[0], rB0 = gB0[0], rB1 = gB1[0];
+        sA[0][lrow0][swz0]      = fp8_repack_x1(rA0, is_odd);
+        sA[0][lrow0 + 64][swz1] = fp8_repack_x1(rA1, is_odd);
+        sB[0][lrow0][swz0]      = fp8_repack_x1(rB0, is_odd);
+        sB[0][lrow0 + 64][swz1] = fp8_repack_x1(rB1, is_odd);
+    }
+    __syncthreads();
+
+    auto compute_buf = [&](int buf, v8f (&tile_acc)[2][4]) {
+        #pragma unroll
+        for (int p = 0; p < 2; p++) {
+            int chk = p * 2 + half;
+            v4u b[4];
+            #pragma unroll
+            for (int j = 0; j < 4; j++) { int rb = wn + j * 16 + idx; b[j] = sB[buf][rb][chk ^ ((rb >> 1) & 3)]; }
+            {
+                int r0 = wm + idx;
+                v4u a0 = sA[buf][r0][chk ^ ((r0 >> 1) & 3)];
+                __builtin_amdgcn_sched_barrier(0);
+                #pragma unroll
+                for (int j = 0; j < 4; j++) tile_acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(lo_v2i(a0), lo_v2i(b[j]), tile_acc[0][j]);
+                #pragma unroll
+                for (int j = 0; j < 4; j++) tile_acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(hi_v2i(a0), hi_v2i(b[j]), tile_acc[0][j]);
+            }
+            {
+                int r1 = wm + 16 + idx;
+                v4u a1 = sA[buf][r1][chk ^ ((r1 >> 1) & 3)];
+                __builtin_amdgcn_sched_barrier(0);
+                #pragma unroll
+                for (int j = 0; j < 4; j++) tile_acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(lo_v2i(a1), lo_v2i(b[j]), tile_acc[1][j]);
+                #pragma unroll
+                for (int j = 0; j < 4; j++) tile_acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(hi_v2i(a1), hi_v2i(b[j]), tile_acc[1][j]);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+        }
+    };
+
+    for (int kb = 0; kb < num_kb; kb++) {
+        bool prefetch_next = (kb + 1 < num_kb);
+        v8f tile_acc[2][4];
+        #pragma unroll
+        for (int i = 0; i < 2; i++)
+            #pragma unroll
+            for (int j = 0; j < 4; j++) tile_acc[i][j] = {0,0,0,0,0,0,0,0};
+
+        {
+            int off1 = kb * 8 + 4;
+            v4u rA0 = gA0[off1], rA1 = gA1[off1], rB0 = gB0[off1], rB1 = gB1[off1];
+            if (tid < BM) sSA[tid] = scaleA[(size_t)kb * M + min(bm + tid, M - 1)];
+            __builtin_amdgcn_sched_barrier(0);
+            compute_buf(0, tile_acc);
+            __builtin_amdgcn_sched_barrier(0);
+            sA[1][lrow0][swz0]      = fp8_repack_x1(rA0, is_odd);
+            sA[1][lrow0 + 64][swz1] = fp8_repack_x1(rA1, is_odd);
+            sB[1][lrow0][swz0]      = fp8_repack_x1(rB0, is_odd);
+            sB[1][lrow0 + 64][swz1] = fp8_repack_x1(rB1, is_odd);
+            __syncthreads();
+        }
+        {
+            v4u rA0, rA1, rB0, rB1;
+            if (prefetch_next) {
+                int off2 = (kb + 1) * 8;
+                rA0 = gA0[off2]; rA1 = gA1[off2]; rB0 = gB0[off2]; rB1 = gB1[off2];
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            compute_buf(1, tile_acc);
+            __builtin_amdgcn_sched_barrier(0);
+            float sb = gSB[kb];
+            int sr = wm + half * 8;
+            #pragma unroll
+            for (int r = 0; r < 8; r++) {
+                float s0 = sSA[sr + r] * sb;
+                #pragma unroll
+                for (int j = 0; j < 4; j++) acc[0][j][r] = fmaf(tile_acc[0][j][r], s0, acc[0][j][r]);
+            }
+            #pragma unroll
+            for (int r = 0; r < 8; r++) {
+                float s1 = sSA[sr + 16 + r] * sb;
+                #pragma unroll
+                for (int j = 0; j < 4; j++) acc[1][j][r] = fmaf(tile_acc[1][j][r], s1, acc[1][j][r]);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            if (prefetch_next) {
+                sA[0][lrow0][swz0]      = fp8_repack_x1(rA0, is_odd);
+                sA[0][lrow0 + 64][swz1] = fp8_repack_x1(rA1, is_odd);
+                sB[0][lrow0][swz0]      = fp8_repack_x1(rB0, is_odd);
+                sB[0][lrow0 + 64][swz1] = fp8_repack_x1(rB1, is_odd);
+                __syncthreads();
+            }
+        }
+    }
+
+    epilogue(acc, bm + wm, bn + wn, half, idx, M, N);
+}
+
 template <Activation ACT>
 struct BiasActEpilogue {
     const uint16_t* bias; // optional nullptr
@@ -596,6 +730,17 @@ inline void gemm_bias_act_fp8(const uint8_t* A, const uint8_t* B,
     detail::BiasActEpilogue<ACT> epi{bias, C};
     dim3 grid((N + 255) / 256, (M + 127) / 128);
     detail::fp8_128x256x64_epilogue_kernel<8><<<grid, 512, 0, stream>>>(A, B, M, N, K, epi);
+}
+
+template <Activation ACT>
+inline void gemm_bias_act_deepgemm_fp8(const uint8_t* A, const uint8_t* B,
+                                       const float* scaleA, const float* scaleB,
+                                       const uint16_t* bias, uint16_t* C,
+                                       int M, int N, int K, hipStream_t stream = 0) {
+    detail::BiasActEpilogue<ACT> epi{bias, C};
+    dim3 grid((N + 127) / 128, (M + 127) / 128);
+    detail::deepgemm_128x128x64_epilogue_kernel<8><<<grid, 256, 0, stream>>>(
+        A, B, scaleA, scaleB, M, N, K, epi);
 }
 
 template <Activation ACT>

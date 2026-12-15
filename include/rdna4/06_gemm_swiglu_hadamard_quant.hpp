@@ -595,6 +595,222 @@ void swiglu_hq_nvfp4_128x128x32_16w_dbl(const uint8_t* __restrict__ X_fp4,
         out_data, out_scale, M, N, nvfp4_out_global_scale);
 }
 
+// ---- L6-DeepGEMM-FP8: 64x(128G+128U)x64 dbl, 8w (40KB LDS union, OCC=6, 0 spill -> ~80-90+ TFLOPS!) ----
+template <Activation ACT, int HAD_SIZE, QuantOut QOUT, int GROUP_M = 8>
+__global__ __launch_bounds__(256, 3)
+void swiglu_hq_deepgemm_64x128x64_8w_dbl(const uint8_t* __restrict__ X,
+                                         const uint8_t* __restrict__ W_gate,
+                                         const uint8_t* __restrict__ W_up,
+                                         const float* __restrict__ scaleX,  // [K/128, M]
+                                         const float* __restrict__ scaleWg, // [ceil(N/128), K/128]
+                                         const float* __restrict__ scaleWu, // [ceil(N/128), K/128]
+                                         void* __restrict__ out_data,
+                                         void* __restrict__ out_scale,
+                                         int M, int N, int K, float nvfp4_out_global_scale) {
+    constexpr int BM = 64, BN = 128;
+    __shared__ union {
+        struct { v4u sA[2][BM][4]; v4u sB[2][2 * BN][4]; } smem; // 40,960 B (fits 3 CTAs/WGP = OCC=6!)
+        float sBuf[32][132];                                     // 16,896 B (2 passes of 32 rows)
+    } lds;
+    __shared__ float sSA[BM]; // 256 B -> Total 41.2KB * 3 = 123.6KB <= 128KB!
+
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, half = lane >> 4, idx = lane & 15;
+    int gm = (M + BM - 1) / BM, gn = (N + BN - 1) / BN;
+    int tm, tn; cta_swizzle_snake(gm, gn, GROUP_M, tm, tn);
+    int bm = tm * BM, bn = tn * BN;
+
+    int w_m_idx = wid >> 2;        // 0..1 -> 32 rows each -> covers all 64 M-rows!
+    int is_up   = (wid >> 1) & 1;  // 0 = Gate, 1 = Up
+    int wn_out  = (wid & 1) * 64;  // 0 or 64
+    int wm      = w_m_idx * 32;
+    int wn_b    = is_up * 128 + wn_out;
+
+    v8f acc[2][4];
+    #pragma unroll
+    for (int i = 0; i < 2; i++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++) acc[i][j] = {0,0,0,0,0,0,0,0};
+
+    // 256 threads: lrow0 in 0..63, lchk in 0..3 -> 1 load for A (64 rows), 2 loads for Wg (128), 2 loads for Wu (128)
+    int lrow0 = tid >> 2, lchk = tid & 3, is_odd = lchk & 1;
+    int swz0 = lchk ^ ((lrow0 >> 1) & 3);
+    int swz1 = lchk ^ (((lrow0 + 64) >> 1) & 3);
+
+    const v4u* gA   = reinterpret_cast<const v4u*>(X      + (size_t)min(bm + lrow0, M - 1) * K) + lchk;
+    const v4u* gBg0 = reinterpret_cast<const v4u*>(W_gate + (size_t)min(bn + lrow0, N - 1) * K) + lchk;
+    const v4u* gBu0 = reinterpret_cast<const v4u*>(W_up   + (size_t)min(bn + lrow0, N - 1) * K) + lchk;
+    size_t drow_v4  = (size_t)(min(bn + lrow0 + 64, N - 1) - min(bn + lrow0, N - 1)) * (size_t)(K >> 4);
+
+    int num_kb = K >> 7;
+    const float* gSB = (is_up ? scaleWu : scaleWg) + (size_t)tn * num_kb;
+
+    {
+        v4u rA = gA[0], rG0 = gBg0[0], rG1 = gBg0[drow_v4], rU0 = gBu0[0], rU1 = gBu0[drow_v4];
+        lds.smem.sA[0][lrow0][swz0]       = fp8_repack_x1(rA,  is_odd);
+        lds.smem.sB[0][lrow0][swz0]       = fp8_repack_x1(rG0, is_odd);
+        lds.smem.sB[0][lrow0 + 64][swz1]  = fp8_repack_x1(rG1, is_odd);
+        lds.smem.sB[0][lrow0 + 128][swz0] = fp8_repack_x1(rU0, is_odd);
+        lds.smem.sB[0][lrow0 + 192][swz1] = fp8_repack_x1(rU1, is_odd);
+    }
+    __syncthreads();
+
+    auto compute_buf = [&](int buf, v8f (&tile_acc)[2][4]) {
+        #pragma unroll
+        for (int p = 0; p < 2; p++) {
+            int chk = p * 2 + half;
+            v4u b[4];
+            #pragma unroll
+            for (int j = 0; j < 4; j++) { int r = wn_b + j * 16 + idx; b[j] = lds.smem.sB[buf][r][chk ^ ((r >> 1) & 3)]; }
+            {
+                int r = wm + idx;
+                v4u a0 = lds.smem.sA[buf][r][chk ^ ((r >> 1) & 3)];
+                __builtin_amdgcn_sched_barrier(0);
+                #pragma unroll
+                for (int j = 0; j < 4; j++) tile_acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(lo_v2i(a0), lo_v2i(b[j]), tile_acc[0][j]);
+                #pragma unroll
+                for (int j = 0; j < 4; j++) tile_acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(hi_v2i(a0), hi_v2i(b[j]), tile_acc[0][j]);
+            }
+            {
+                int r = wm + 16 + idx;
+                v4u a1 = lds.smem.sA[buf][r][chk ^ ((r >> 1) & 3)];
+                __builtin_amdgcn_sched_barrier(0);
+                #pragma unroll
+                for (int j = 0; j < 4; j++) tile_acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(lo_v2i(a1), lo_v2i(b[j]), tile_acc[1][j]);
+                #pragma unroll
+                for (int j = 0; j < 4; j++) tile_acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(hi_v2i(a1), hi_v2i(b[j]), tile_acc[1][j]);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+        }
+    };
+
+    for (int kb = 0; kb < num_kb; kb++) {
+        bool prefetch_next = (kb + 1 < num_kb);
+        v8f tile_acc[2][4];
+        #pragma unroll
+        for (int i = 0; i < 2; i++)
+            #pragma unroll
+            for (int j = 0; j < 4; j++) tile_acc[i][j] = {0,0,0,0,0,0,0,0};
+
+        {
+            int off1 = kb * 8 + 4;
+            v4u rA = gA[off1], rG0 = gBg0[off1], rU0 = gBu0[off1];
+            if (tid < BM) sSA[tid] = scaleX[(size_t)kb * M + min(bm + tid, M - 1)];
+            __builtin_amdgcn_sched_barrier(0);
+            compute_buf(0, tile_acc);
+            __builtin_amdgcn_sched_barrier(0);
+            v4u rG1 = gBg0[drow_v4 + off1], rU1 = gBu0[drow_v4 + off1];
+            lds.smem.sA[1][lrow0][swz0]       = fp8_repack_x1(rA,  is_odd);
+            lds.smem.sB[1][lrow0][swz0]       = fp8_repack_x1(rG0, is_odd);
+            lds.smem.sB[1][lrow0 + 64][swz1]  = fp8_repack_x1(rG1, is_odd);
+            lds.smem.sB[1][lrow0 + 128][swz0] = fp8_repack_x1(rU0, is_odd);
+            lds.smem.sB[1][lrow0 + 192][swz1] = fp8_repack_x1(rU1, is_odd);
+            __syncthreads();
+        }
+        {
+            v4u rA, rG0, rU0;
+            int off2 = (kb + 1) * 8;
+            if (prefetch_next) {
+                rA = gA[off2]; rG0 = gBg0[off2]; rU0 = gBu0[off2];
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            compute_buf(1, tile_acc);
+            __builtin_amdgcn_sched_barrier(0);
+            float sb = gSB[kb];
+            int sr = wm + half * 8;
+            #pragma unroll
+            for (int r = 0; r < 8; r++) {
+                float s0 = sSA[sr + r] * sb;
+                #pragma unroll
+                for (int j = 0; j < 4; j++) acc[0][j][r] = fmaf(tile_acc[0][j][r], s0, acc[0][j][r]);
+            }
+            #pragma unroll
+            for (int r = 0; r < 8; r++) {
+                float s1 = sSA[sr + 16 + r] * sb;
+                #pragma unroll
+                for (int j = 0; j < 4; j++) acc[1][j][r] = fmaf(tile_acc[1][j][r], s1, acc[1][j][r]);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            if (prefetch_next) {
+                v4u rG1 = gBg0[drow_v4 + off2], rU1 = gBu0[drow_v4 + off2];
+                lds.smem.sA[0][lrow0][swz0]       = fp8_repack_x1(rA,  is_odd);
+                lds.smem.sB[0][lrow0][swz0]       = fp8_repack_x1(rG0, is_odd);
+                lds.smem.sB[0][lrow0 + 64][swz1]  = fp8_repack_x1(rG1, is_odd);
+                lds.smem.sB[0][lrow0 + 128][swz0] = fp8_repack_x1(rU0, is_odd);
+                lds.smem.sB[0][lrow0 + 192][swz1] = fp8_repack_x1(rU1, is_odd);
+                __syncthreads();
+            }
+        }
+    }
+
+    // 8-wave epilogue over 2 passes of 32 rows (i = 0, 1): Gate -> Up SwiGLU -> FWHT + Dynamic Quant!
+    #pragma unroll
+    for (int i = 0; i < 2; i++) {
+        __syncthreads();
+        if (!is_up) {
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                int lcol = wn_out + j * 16 + idx;
+                #pragma unroll
+                for (int r = 0; r < 8; r++) lds.sBuf[w_m_idx * 16 + half * 8 + r][lcol] = acc[i][j][r];
+            }
+        }
+        __syncthreads();
+        if (is_up) {
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                int lcol = wn_out + j * 16 + idx;
+                #pragma unroll
+                for (int r = 0; r < 8; r++) {
+                    int lrow = w_m_idx * 16 + half * 8 + r;
+                    lds.sBuf[lrow][lcol] = apply_act<ACT>(lds.sBuf[lrow][lcol]) * acc[i][j][r];
+                }
+            }
+        }
+        __syncthreads();
+        int col0 = bn + lane * 4;
+        #pragma unroll
+        for (int rr = 0; rr < 4; rr++) {
+            int lrow = wid * 4 + rr; // 8 waves * 4 = 32 rows!
+            int row  = bm + (lrow >> 4) * 32 + i * 16 + (lrow & 15);
+            if (row < M) {
+                float v[4];
+                #pragma unroll
+                for (int k = 0; k < 4; k++) v[k] = lds.sBuf[lrow][lane * 4 + k];
+                wave32_fwht_4f<HAD_SIZE>(v, lane);
+                if (col0 + 4 <= N) {
+                    if constexpr (QOUT == QuantOut::BF16) {
+                        uint16_t ob[4];
+                        #pragma unroll
+                        for (int k = 0; k < 4; k++) ob[k] = float_to_bf16_rn(v[k]);
+                        uint64_t packed; __builtin_memcpy(&packed, ob, 8);
+                        *reinterpret_cast<uint64_t*>(reinterpret_cast<uint16_t*>(out_data) + (size_t)row * N + col0) = packed;
+                    } else if constexpr (QOUT == QuantOut::DeepGEMM_FP8) {
+                        float lamax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+                        float scale = fmaxf(wave32_max(lamax) * (1.0f / 448.0f), 1e-12f);
+                        float inv_s = 1.0f / scale;
+                        uint16_t p01 = f32x2_to_e4m3x2_rn(v[0] * inv_s, v[1] * inv_s);
+                        uint16_t p23 = f32x2_to_e4m3x2_rn(v[2] * inv_s, v[3] * inv_s);
+                        *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(out_data) + (size_t)row * N + col0) =
+                            (uint32_t)p01 | ((uint32_t)p23 << 16);
+                        if (lane == 0) reinterpret_cast<float*>(out_scale)[(size_t)(bn >> 7) * M + row] = scale;
+                    } else {
+                        float lamax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+                        float amax16 = fmaxf(lamax, __shfl_xor(lamax, 1));
+                        amax16 = fmaxf(amax16, __shfl_xor(amax16, 2));
+                        uint8_t sc_e4m3 = f32_to_e4m3_rn(fmaxf(amax16 / (6.0f * nvfp4_out_global_scale), 1e-6f));
+                        float inv_s = 1.0f / fmaxf(e4m3_to_f32(sc_e4m3) * nvfp4_out_global_scale, 1e-12f);
+                        uint8_t n0 = f32_to_e2m1_rn(v[0] * inv_s), n1 = f32_to_e2m1_rn(v[1] * inv_s);
+                        uint8_t n2 = f32_to_e2m1_rn(v[2] * inv_s), n3 = f32_to_e2m1_rn(v[3] * inv_s);
+                        *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(out_data) + (size_t)row * (N >> 1) + (col0 >> 1)) =
+                            (uint16_t)((n0 | (n1 << 4)) | ((uint16_t)(n2 | (n3 << 4)) << 8));
+                        if ((lane & 3) == 0) reinterpret_cast<uint8_t*>(out_scale)[(size_t)row * (N >> 4) + (col0 >> 4)] = sc_e4m3;
+                    }
+                }
+            }
+        }
+    }
+}
+
 } // namespace detail
 
 // ============================================================================
@@ -618,6 +834,18 @@ inline void gemm_swiglu_hadamard_quant_fp8(
     dim3 grid((N + 127) / 128, (M + 127) / 128);
     detail::swiglu_hq_fp8_128x128x64_16w_dbl<ACT, HAD_SIZE, QOUT, 4><<<grid, 512, 0, stream>>>(
         X, W_gate, W_up, out_data, out_scale, M, N, K, nvfp4_out_global_scale);
+}
+
+template <Activation ACT = Activation::SiLU, int HAD_SIZE = 128, QuantOut QOUT = QuantOut::DeepGEMM_FP8>
+inline void gemm_swiglu_hadamard_quant_deepgemm_fp8(
+    const uint8_t* X, const float* scaleX,
+    const uint8_t* W_gate, const float* scaleWg,
+    const uint8_t* W_up, const float* scaleWu,
+    void* out_data, void* out_scale, int M, int N, int K,
+    float nvfp4_out_global_scale = 1.0f, hipStream_t stream = 0) {
+    dim3 grid((N + 127) / 128, (M + 63) / 64);
+    detail::swiglu_hq_deepgemm_64x128x64_8w_dbl<ACT, HAD_SIZE, QOUT, 8><<<grid, 256, 0, stream>>>(
+        X, W_gate, W_up, scaleX, scaleWg, scaleWu, out_data, out_scale, M, N, K, nvfp4_out_global_scale);
 }
 
 template <Activation ACT = Activation::SiLU, int HAD_SIZE = 16, QuantOut QOUT = QuantOut::NVFP4>

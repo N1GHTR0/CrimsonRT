@@ -94,6 +94,18 @@ inline void gemm_adaln_residual_fp8(const uint8_t* A, const uint8_t* B,
 }
 
 template <GateMode GMODE>
+inline void gemm_adaln_residual_deepgemm_fp8(const uint8_t* A, const uint8_t* B,
+                                             const float* scaleA, const float* scaleB,
+                                             const uint16_t* bias, const uint16_t* gate,
+                                             const uint16_t* residual, uint16_t* C,
+                                             int M, int N, int K, hipStream_t stream = 0) {
+    detail::AdaLNResidualEpilogue<GMODE> epi{bias, gate, residual, C};
+    dim3 grid((N + 127) / 128, (M + 127) / 128);
+    detail::deepgemm_128x128x64_epilogue_kernel<8><<<grid, 256, 0, stream>>>(
+        A, B, scaleA, scaleB, M, N, K, epi);
+}
+
+template <GateMode GMODE>
 inline void gemm_adaln_residual_nvfp4(const uint8_t* A_fp4, const uint8_t* B_fp4,
                                       const uint8_t* scaleA, const uint8_t* scaleB,
                                       const uint16_t* bias, const uint16_t* gate,

@@ -641,6 +641,150 @@ void qkv_sage_prep_nvfp4_128x128x32(
         Q_q, sQ, K_q, sK, V_fp8, sV, M, q_cols, k_cols, rotary_dim, eps);
 }
 
+// ---- L13-DeepGEMM-FP8: 128x128x64 dbl 8w (32.5KB LDS union, 0 spill -> 7-in-1 Block-Scaled FP8 QKV!) ----
+template <RopeStyle ROPE, QKQuantMode QMODE, int HAD_SIZE, int GROUP_M = 8>
+__global__ __launch_bounds__(256, 3)
+void qkv_sage_prep_deepgemm_128x128x64(
+    const uint8_t* __restrict__ X, const uint8_t* __restrict__ W_qkv,
+    const float* __restrict__ scaleX, const float* __restrict__ scaleW,
+    const uint16_t* __restrict__ q_norm_w, const uint16_t* __restrict__ k_norm_w,
+    const float* __restrict__ cos_table, const float* __restrict__ sin_table,
+    uint8_t* __restrict__ Q_q, float* __restrict__ sQ,
+    uint8_t* __restrict__ K_q, float* __restrict__ sK,
+    uint8_t* __restrict__ V_fp8, float* __restrict__ sV,
+    int M, int N, int K, int q_cols, int k_cols, int rotary_dim, float eps) {
+
+    constexpr int BM = 128, BN = 128;
+    __shared__ union {
+        struct { v4u sA[2][BM][4]; v4u sB[2][BN][4]; } smem; // 32,768 B
+        float sEpi[32][132];                                 // 16,896 B
+        float sV64[64][128];                                 // 32,768 B
+    } lds;
+    __shared__ float sSA[BM];
+
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, half = lane >> 4, idx = lane & 15;
+    int gm = (M + BM - 1) / BM, gn = (N + BN - 1) / BN;
+    int tm, tn; cta_swizzle_snake(gm, gn, GROUP_M, tm, tn);
+    int bm = tm * BM, bn = tn * BN;
+
+    int wm = (wid >> 1) * 32, wn = (wid & 1) * 64;
+    v8f acc[2][4];
+    #pragma unroll
+    for (int i = 0; i < 2; i++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++) acc[i][j] = {0,0,0,0,0,0,0,0};
+
+    int lrow0 = tid >> 2, lchk = tid & 3, is_odd = lchk & 1;
+    int swz0 = lchk ^ ((lrow0 >> 1) & 3);
+    int swz1 = lchk ^ (((lrow0 + 64) >> 1) & 3);
+
+    const v4u* gA0 = reinterpret_cast<const v4u*>(X     + (size_t)min(bm + lrow0,      M - 1) * K) + lchk;
+    const v4u* gA1 = reinterpret_cast<const v4u*>(X     + (size_t)min(bm + lrow0 + 64, M - 1) * K) + lchk;
+    const v4u* gB0 = reinterpret_cast<const v4u*>(W_qkv + (size_t)min(bn + lrow0,      N - 1) * K) + lchk;
+    const v4u* gB1 = reinterpret_cast<const v4u*>(W_qkv + (size_t)min(bn + lrow0 + 64, N - 1) * K) + lchk;
+
+    int num_kb = K >> 7;
+    const float* gSB = scaleW + (size_t)tn * num_kb;
+
+    {
+        v4u rA0 = gA0[0], rA1 = gA1[0], rB0 = gB0[0], rB1 = gB1[0];
+        lds.smem.sA[0][lrow0][swz0]      = fp8_repack_x1(rA0, is_odd);
+        lds.smem.sA[0][lrow0 + 64][swz1] = fp8_repack_x1(rA1, is_odd);
+        lds.smem.sB[0][lrow0][swz0]      = fp8_repack_x1(rB0, is_odd);
+        lds.smem.sB[0][lrow0 + 64][swz1] = fp8_repack_x1(rB1, is_odd);
+    }
+    __syncthreads();
+
+    auto compute_buf = [&](int buf, v8f (&tile_acc)[2][4]) {
+        #pragma unroll
+        for (int p = 0; p < 2; p++) {
+            int chk = p * 2 + half;
+            v4u b[4];
+            #pragma unroll
+            for (int j = 0; j < 4; j++) { int r = wn + j * 16 + idx; b[j] = lds.smem.sB[buf][r][chk ^ ((r >> 1) & 3)]; }
+            {
+                int r = wm + idx;
+                v4u a0 = lds.smem.sA[buf][r][chk ^ ((r >> 1) & 3)];
+                __builtin_amdgcn_sched_barrier(0);
+                #pragma unroll
+                for (int j = 0; j < 4; j++) tile_acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(lo_v2i(a0), lo_v2i(b[j]), tile_acc[0][j]);
+                #pragma unroll
+                for (int j = 0; j < 4; j++) tile_acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(hi_v2i(a0), hi_v2i(b[j]), tile_acc[0][j]);
+            }
+            {
+                int r = wm + 16 + idx;
+                v4u a1 = lds.smem.sA[buf][r][chk ^ ((r >> 1) & 3)];
+                __builtin_amdgcn_sched_barrier(0);
+                #pragma unroll
+                for (int j = 0; j < 4; j++) tile_acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(lo_v2i(a1), lo_v2i(b[j]), tile_acc[1][j]);
+                #pragma unroll
+                for (int j = 0; j < 4; j++) tile_acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(hi_v2i(a1), hi_v2i(b[j]), tile_acc[1][j]);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+        }
+    };
+
+    for (int kb = 0; kb < num_kb; kb++) {
+        bool prefetch_next = (kb + 1 < num_kb);
+        v8f tile_acc[2][4];
+        #pragma unroll
+        for (int i = 0; i < 2; i++)
+            #pragma unroll
+            for (int j = 0; j < 4; j++) tile_acc[i][j] = {0,0,0,0,0,0,0,0};
+
+        {
+            int off1 = kb * 8 + 4;
+            v4u rA0 = gA0[off1], rA1 = gA1[off1], rB0 = gB0[off1], rB1 = gB1[off1];
+            if (tid < BM) sSA[tid] = scaleX[(size_t)kb * M + min(bm + tid, M - 1)];
+            __builtin_amdgcn_sched_barrier(0);
+            compute_buf(0, tile_acc);
+            __builtin_amdgcn_sched_barrier(0);
+            lds.smem.sA[1][lrow0][swz0]      = fp8_repack_x1(rA0, is_odd);
+            lds.smem.sA[1][lrow0 + 64][swz1] = fp8_repack_x1(rA1, is_odd);
+            lds.smem.sB[1][lrow0][swz0]      = fp8_repack_x1(rB0, is_odd);
+            lds.smem.sB[1][lrow0 + 64][swz1] = fp8_repack_x1(rB1, is_odd);
+            __syncthreads();
+        }
+        {
+            v4u rA0, rA1, rB0, rB1;
+            if (prefetch_next) {
+                int off2 = (kb + 1) * 8;
+                rA0 = gA0[off2]; rA1 = gA1[off2]; rB0 = gB0[off2]; rB1 = gB1[off2];
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            compute_buf(1, tile_acc);
+            __builtin_amdgcn_sched_barrier(0);
+            float sb = gSB[kb];
+            int sr = wm + half * 8;
+            #pragma unroll
+            for (int r = 0; r < 8; r++) {
+                float s0 = sSA[sr + r] * sb;
+                #pragma unroll
+                for (int j = 0; j < 4; j++) acc[0][j][r] = fmaf(tile_acc[0][j][r], s0, acc[0][j][r]);
+            }
+            #pragma unroll
+            for (int r = 0; r < 8; r++) {
+                float s1 = sSA[sr + 16 + r] * sb;
+                #pragma unroll
+                for (int j = 0; j < 4; j++) acc[1][j][r] = fmaf(tile_acc[1][j][r], s1, acc[1][j][r]);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            if (prefetch_next) {
+                lds.smem.sA[0][lrow0][swz0]      = fp8_repack_x1(rA0, is_odd);
+                lds.smem.sA[0][lrow0 + 64][swz1] = fp8_repack_x1(rA1, is_odd);
+                lds.smem.sB[0][lrow0][swz0]      = fp8_repack_x1(rB0, is_odd);
+                lds.smem.sB[0][lrow0 + 64][swz1] = fp8_repack_x1(rB1, is_odd);
+                __syncthreads();
+            }
+        }
+    }
+
+    qkv_sage_prep_epilogue_128x128<ROPE, QMODE, HAD_SIZE>(
+        lds.sEpi, lds.sV64, acc, bm, bn, tid, wid, lane, half, idx,
+        q_norm_w, k_norm_w, cos_table, sin_table,
+        Q_q, sQ, K_q, sK, V_fp8, sV, M, q_cols, k_cols, rotary_dim, eps);
+}
+
 } // namespace detail
 
 // ============================================================================
@@ -671,6 +815,21 @@ inline void gemm_qkv_sage_prep_fp8(
     dim3 grid((N + 127) / 128, (M + 127) / 128);
     detail::qkv_sage_prep_fp8_128x128x64<ROPE, QMODE, HAD_SIZE, 8><<<grid, 256, 0, stream>>>(
         X, W_qkv, q_norm_w, k_norm_w, cos_table, sin_table,
+        Q_q, sQ, K_q, sK, V_fp8, sV, M, N, K, q_cols, k_cols, rotary_dim, eps);
+}
+
+template <RopeStyle ROPE = RopeStyle::Interleaved, QKQuantMode QMODE = QKQuantMode::INT8, int HAD_SIZE = 128>
+inline void gemm_qkv_sage_prep_deepgemm_fp8(
+    const uint8_t* X, const float* scaleX,
+    const uint8_t* W_qkv, const float* scaleW,
+    const uint16_t* q_norm_w, const uint16_t* k_norm_w,
+    const float* cos_table, const float* sin_table,
+    uint8_t* Q_q, float* sQ, uint8_t* K_q, float* sK, uint8_t* V_fp8, float* sV,
+    int M, int N, int K, int q_cols, int k_cols,
+    int rotary_dim = 128, float eps = 1e-6f, hipStream_t stream = 0) {
+    dim3 grid((N + 127) / 128, (M + 127) / 128);
+    detail::qkv_sage_prep_deepgemm_128x128x64<ROPE, QMODE, HAD_SIZE, 8><<<grid, 256, 0, stream>>>(
+        X, W_qkv, scaleX, scaleW, q_norm_w, k_norm_w, cos_table, sin_table,
         Q_q, sQ, K_q, sK, V_fp8, sV, M, N, K, q_cols, k_cols, rotary_dim, eps);
 }
 
