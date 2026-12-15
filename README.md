@@ -2,7 +2,7 @@
 
 [![Architecture](https://img.shields.io/badge/AMD-RDNA%204%20(gfx1200%20%2F%20gfx1201)-red)]()
 [![ROCm](https://img.shields.io/badge/ROCm-7.1%2B%20%2F%20HIP%20C%2B%2B17-blue)]()
-[![Zero Spill](https://img.shields.io/badge/VGPR%20Spills-0%20%2F%20162%20Kernels-brightgreen)]()
+[![Zero Spill](https://img.shields.io/badge/VGPR%20Spills-0%20%2F%20307%20Kernels-brightgreen)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 A **header-only**, **100% zero-VGPR-spill** HIP/ROCm kernel library built specifically for **AMD RDNA 4 GPUs** (Radeon RX 9060 XT `gfx1200`, RX 9070 / 9070 XT `gfx1201`).
@@ -17,12 +17,12 @@ Every kernel in this library maps directly to real production layers in six mode
 
 | Model | Architecture | Attention / Recurrence | FFN / MoE | Precision & Norm | Covered By |
 |---|---|---|---|---|---|
-| **Qwen4-35B-A3B** | Hybrid 3:1 DeltaNet + QSA + 256-Expert MoE | Gated DeltaNet (`QKVZ + SiLU + L2Norm`) + QSA (`HalfSplit Partial RoPE`) | 256-expert SwiGLU MoE (`top-8`) | BF16 / DeepGEMM FP8 / NVFP4, QK-RMSNorm | `L02`, `L04`, `L05`, `L07`, `L08`, `L09`, `L10`, `L11` |
-| **Inkling-2-Mini (26.4B)** | 3× Looped Sparse MoE + AttnRes | GQA (`HalfSplit RoPE`) + QK-RMSNorm | 128-expert SwiGLU MoE (`top-8`) | Native **NVFP4 + Online Hadamard** | `L02`, `L04`, `L05`, `L06`, `L08`, `L09`, `L10`, `L11` |
-| **Qwen-Image 2.1** | Double-Stream MMDiT | Bidirectional MHA (`Interleaved MS-RoPE`) | SwiGLU + AdaLN-Zero (`scale, shift, gate`) | BF16 / FP8 / NVFP4, QK-RMSNorm | `L01`, `L02`, `L03`, `L04`, `L05`, `L06`, `L08`, `L11` |
-| **Z-Image / Z-Image-Turbo** | Single-Stream $S^3$-DiT | Bidirectional MHA (`Interleaved 3D-RoPE`) | SwiGLU + AdaLN-Zero | BF16 / FP8 / NVFP4, QK-RMSNorm | `L01`, `L02`, `L03`, `L04`, `L05`, `L06`, `L08`, `L11` |
-| **LTX-2.5** | Dual-Stream Video (14B) + Audio (5B) DiT | Bidirectional & Cross-Attn (`Interleaved 1D/3D-RoPE`) | GELU / GEGLU + Cross-Modality AdaLN-Zero | BF16 / FP8 / NVFP4, QK-RMSNorm | `L01`, `L02`, `L03`, `L04`, `L05`, `L06`, `L08`, `L11` |
-| **MiniMax H3 (Hailuo 3.0)** | 33B Single-Stream Omni DiT (Video+Audio+Text) | Bidirectional MHA (`Interleaved 3D MM-RoPE`) | SwiGLU + **Per-Token** Modality AdaLN-Zero | BF16 / FP8 / NVFP4, QK-RMSNorm | `L01`, `L02`, `L03`, `L04`, `L05`, `L06`, `L08`, `L11` |
+| **Qwen4-35B-A3B** | Hybrid 3:1 DeltaNet + QSA + 256-Expert MoE | Gated DeltaNet (`QKVZ + SiLU + L2Norm`) + QSA (`HalfSplit Partial RoPE`) | 256-expert SwiGLU MoE (`top-8`) | BF16 / DeepGEMM FP8 / NVFP4, QK-RMSNorm | `L02`, `L04`, `L06`, `L07`, `L09`, `L10`, `L12–L15` |
+| **Inkling-2-Mini (26.4B)** | 3× Looped Sparse MoE + AttnRes | GQA (`HalfSplit RoPE`) + QK-RMSNorm | 128-expert SwiGLU MoE (`top-8`) | Native **NVFP4 + Online Hadamard** | `L02`, `L04`, `L06`, `L09`, `L10`, `L12–L15` |
+| **Qwen-Image 2.1** | Double-Stream MMDiT + VAE | Bidirectional MHA (`Interleaved MS-RoPE`) | SwiGLU + AdaLN-Zero (`scale, shift, gate`) | BF16 / DeepGEMM FP8 / NVFP4 + FP16 VAE | `L01–L06`, `L11–L13`, `L16` |
+| **Z-Image / Z-Image-Turbo** | Single-Stream $S^3$-DiT + VAE | Bidirectional MHA (`Interleaved 3D-RoPE`) | SwiGLU + AdaLN-Zero | BF16 / DeepGEMM FP8 / NVFP4 + FP16 VAE | `L01–L06`, `L11–L13`, `L16` |
+| **LTX-2.5** | Dual-Stream Video (14B) + Audio (5B) DiT + VAE | Bidirectional & Cross-Attn (`Interleaved 1D/3D-RoPE`) | GELU / GEGLU + Cross-Modality AdaLN-Zero | BF16 / DeepGEMM FP8 / NVFP4 + FP16 VAE | `L01–L06`, `L11–L13`, `L16` |
+| **MiniMax H3 (Hailuo 3.0)** | 33B Single-Stream Omni DiT (Video+Audio+Text) | Bidirectional MHA (`Interleaved 3D MM-RoPE`) | SwiGLU + **Per-Token** Modality AdaLN-Zero | BF16 / DeepGEMM FP8 / NVFP4, QK-RMSNorm | `L01–L06`, `L11–L13`, `L15`, `L16` |
 
 ---
 
@@ -44,16 +44,21 @@ rdna4_kernels/
 │   ├── 09_moe_router_topk_softmax.hpp        # [L09] 4-in-1 MoE Router GEMM + Softmax/Sigmoid + Wave32 Top-K + Renorm (E=128/256)
 │   ├── 10_moe_grouped_expert_swiglu.hpp      # [L10] Single-Launch Grouped MoE Expert Dual-GEMM SwiGLU + FWHT + Dynamic Quant
 │   ├── 11_flash_attention_rdna4.hpp          # [L11] Native RDNA 4 Register-Q Pipelined WMMA FlashAttention-2 (D=128, GQA/Causal)
-│   ├── 12_sage_attention_rdna4.hpp           # [L12] Native RDNA 4 SageAttention-2++ (INT8/FP8 QK + K-Smooth + H128 + 64x1 FP8 V)
-│   ├── 13_gemm_qkv_sage_prep.hpp             # [L13] 7-in-1 QKV + QK-RMSNorm + RoPE + H128 + INT8 Q/K + 64x1 FP8 V + BHSD Layout
-│   └── 14_flash_decoding_splitkv.hpp         # [L14] GQA-Shared Split-KV FlashDecoding (BF16 & INT8-K/FP8-V KV-Cache, Sq=1)
+│   ├── 12_sage_attention_rdna4.hpp           # [L12] Turbo SageAttention-2++ (INT8/FP8 QK + K-Smooth + H128 + PerCh/64x1 FP8 V)
+│   ├── 13_gemm_qkv_sage_prep.hpp             # [L13] 7-in-1 QKV + QK-RMSNorm + RoPE + H128 + INT8 Q/K + 64x1 FP8 V + BHSD (BF16/FP8/DeepGEMM/NVFP4)
+│   ├── 14_flash_decoding_splitkv.hpp         # [L14] GQA-Shared Split-KV FlashDecoding (BF16 & INT8-K/FP8-V KV-Cache, Sq=1)
+│   ├── 15_gemv_decode.hpp                    # [L15] Bandwidth-Saturating Decode GEMV (M=1..8, BF16 / DeepGEMM FP8 / NVFP4 + SwiGLU)
+│   └── 16_vae_groupnorm_silu.hpp             # [L16] Fused FP16/BF16 VAE GroupNorm(G=32) + SiLU + Residual (LDS-cached & 1024²)
 ├── benchmarks/
 │   ├── bench_all_fusions.cpp                 # Verification + Fused-vs-Unfused benchmarks for L01–L06 (18 tests)
 │   ├── bench_advanced_fusions.cpp            # Verification + Fused-vs-Unfused benchmarks for L07–L11 (13 tests)
 │   ├── bench_quant_accuracy.cpp              # Exact FP32 ground-truth accuracy: BF16 vs DeepGEMM FP8 vs NVFP4
 │   ├── bench_sage_attention.cpp              # SageAttention-2++ quality ablation (K-Smooth/Hadamard) & speed vs BF16 FA2
 │   ├── bench_qkv_sage_e2e.cpp                # End-to-End Attention Block: [L13 7-in-1 -> L12 SageAttn] vs BF16-FA2
-│   └── bench_flash_decoding.cpp              # GQA-Shared Split-KV FlashDecoding (4K..32K context, BF16 vs INT8/FP8 KV)
+│   ├── bench_flash_decoding.cpp              # GQA-Shared Split-KV FlashDecoding (4K..32K context, BF16 vs INT8/FP8 KV)
+│   ├── bench_deepgemm_fusions.cpp            # Verification & speed for DeepGEMM 1x128 fused kernels (L01, L02, L06, L13)
+│   ├── bench_gemv_decode.cpp                 # L15 Decode GEMV (M=1..8) vs smallM_32 WMMA bandwidth & speedup benchmark
+│   └── bench_vae_groupnorm.cpp               # L16 Fused FP16/BF16 VAE GroupNorm+SiLU SQNR & 128²..1024² speed benchmark
 ├── CMakeLists.txt
 ├── LICENSE
 └── README.md
@@ -63,8 +68,8 @@ rdna4_kernels/
 
 ## Silicon-Verified Benchmarks (AMD Radeon RX 9060 XT 16 GB, `gfx1200`, ROCm 7.2)
 
-- **Compiler verification:** `116 / 116` compiled kernels = **`0` VGPR spills** (`ScratchSize [bytes/lane]: 0`) via `-Rpass-analysis=kernel-resource-usage`.
-- **Correctness verification:** **`31 / 31` fusion tests PASS** + **`152 / 152` base GEMM tests PASS** across 38 shapes.
+- **Compiler verification:** `307 / 307` compiled kernels across all 9 benchmark suites = **`0` VGPR spills** (`ScratchSize [bytes/lane]: 0`) via `-Rpass-analysis=kernel-resource-usage`.
+- **Correctness verification:** **`44 / 44` fusion/attention/GEMV/VAE tests PASS** + **`152 / 152` base GEMM tests PASS** across 38 shapes.
 
 ### 1. Fused vs Unfused Performance (Levels 01 – 11)
 
@@ -124,31 +129,61 @@ rdna4_kernels/
 
 *(K-Smooth + `H128` Hadamard boosts INT8 QK by **+12.2 dB** over plain INT8 and **+19.6 dB** over plain FP8, matching BF16 quality while cutting `MaxAbsErr` on Bidir from `0.883` → `0.758`!)*
 
-#### Speed Benchmark vs BF16 FlashAttention-2 (`0` VGPR Spills, Const `P*448` Scale, `Br=128, Bc=64, D=128`)
+#### Speed Benchmark vs BF16 FlashAttention-2 (`0` VGPR Spills, `OCC=8`, `v_perm_b32` V-Transpose + Branchless Softmax)
 
-| Config | BF16 FA2 | Sage INT8+FP8 Core | Speedup vs FA2 | Sage INT8+FP8 E2E (w/ Prep) | FP8+FP8 Core |
+| Config (`D = 128`) | BF16 FA2 | Sage INT8 + `64×1` BlkV | **Sage INT8 + PerChV Turbo** | Speedup vs FA2 | FP8 + PerChV Turbo |
 |---|---:|---:|---:|---:|---:|
-| **Bidir `H24:24, S=2048` (DiT)** | `3.42 ms (15.1 T)` | **`1.56 ms (33.0 T)`** | **`2.19×`** | `2.03 ms (1.69×)` | `1.43 ms (36.2 T)` |
-| **Causal `H32:8, S=2048` (LLM GQA)** | `2.55 ms (13.5 T)` | **`1.12 ms (30.7 T)`** | **`2.28×`** *(**4.74×** vs Unfused)* | `1.46 ms (1.74×)` | `1.06 ms (32.4 T)` |
-| **Bidir `H24:24, S=4096` (Video DiT)** | `9.31 ms (22.1 T)` | **`3.94 ms (52.4 T)`** | **`2.37×`** *(**3.34×** vs Unfused)* | `4.81 ms (1.94×)` | `3.89 ms (53.0 T)` |
-| **Causal `H32:8, S=4096` (LLM Prefill)** | `7.06 ms (19.5 T)` | **`3.15 ms (43.7 T)`** | **`2.24×`** | `3.92 ms (1.80×)` | `3.10 ms (44.4 T)` |
+| **Bidir `H24:24, S=2048` (DiT)** | `3.54 ms (14.6 T)` | `1.58 ms (32.7 T)` | **`1.45 ms (35.5 T)`** | **`2.43×`** | `1.40 ms (36.8 T)` |
+| **Causal `H32:8, S=2048` (LLM GQA)** | `2.66 ms (12.9 T)` | `1.04 ms (33.0 T)` | **`0.99 ms (34.7 T)`** | **`2.68×`** | `0.96 ms (35.6 T)` |
+| **Bidir `H24:24, S=4096` (Video DiT)** | `9.53 ms (21.6 T)` | `3.84 ms (53.7 T)` | **`3.67 ms (56.2 T)`** | **`2.60×`** | `3.67 ms (56.2 T)` |
+| **Causal `H32:8, S=4096` (LLM Prefill)** | `7.05 ms (19.5 T)` | `2.75 ms (50.0 T)` | **`2.66 ms (51.7 T)`** | **`2.65×`** | `2.65 ms (51.9 T)` |
+| **Bidir `H24:24, S=8192` (Long Video)** | `32.71 ms (25.2 T)` | `14.51 ms (56.8 T)` | **`13.84 ms (59.6 T)`** | **`2.36×`** | **`13.73 ms (60.1 T)`** |
+| **Causal `H32:8, S=8192` (Long LLM)** | `25.82 ms (21.3 T)` | `9.85 ms (55.8 T)` | **`9.45 ms (58.2 T)`** | **`2.73×`** | `9.56 ms (57.5 T)` |
 
 ### 5. End-to-End Attention Block (`L13 7-in-1 QKV-SagePrep → L12 SageAttention-2++`, `0.000 ms` Prep!)
 
 | Attention Block (`QKV + Norm + RoPE + BHSD + Attention`) | BF16-FA2 Pipeline | Unfused SagePrep + L12 | **L13 (7-in-1) + L12** | Speedup vs BF16-FA2 | L13 Throughput |
 |---|---:|---:|---:|---:|---:|
-| **DiT Bidir `H24:24, S=4096, K=3072`** | `15.10 ms` | `6.99 ms` | **`6.33 ms`** | **`2.39×`** | **`108.4 TFLOPS`** |
-| **LLM Causal `H32:8, S=4096, K=4096`** | `13.67 ms` | `5.60 ms` | **`5.33 ms`** | **`2.57×`** | **`100.0 TFLOPS`** |
-| **DiT Bidir `H24:24, S=2048, K=3072`** | `4.23 ms` | `2.53 ms` | **`2.10 ms`** | **`2.01×`** | **`111.5 TFLOPS`** |
-| **LLM Causal `H32:8, S=2048, K=4096`** | `5.46 ms` | `2.17 ms` | **`1.93 ms`** | **`2.83×`** | **`105.2 TFLOPS`** |
+| **DiT Bidir `H24:24, S=4096, K=3072`** | `15.56 ms` | `7.01 ms` | **`6.23 ms`** | **`2.50×`** | **`108.8 TFLOPS`** |
+| **LLM Causal `H32:8, S=4096, K=4096`** | `13.60 ms` | `5.28 ms` | **`5.04 ms`** | **`2.70×`** | **`97.8 TFLOPS`** |
+| **DiT Bidir `H24:24, S=2048, K=3072`** | `4.24 ms` | `2.52 ms` | **`2.11 ms`** | **`2.01×`** | **`109.3 TFLOPS`** |
+| **LLM Causal `H32:8, S=2048, K=4096`** | `5.41 ms` | `2.11 ms` | **`1.85 ms`** | **`2.93×`** | **`103.8 TFLOPS`** |
 
-### 6. L14 GQA-Shared Split-KV FlashDecoding (`Sq = 1`, `0` VGPR Spills)
+### 6. End-to-End DeepGEMM `1×128 × 128×128` Block-Scaled FP8 Fused Engine (`0` Spills, `CosSim 0.9995`)
+
+| Kernel | Shape | Latency | Effective Perf | Accuracy (`rel_L2`) |
+|---|---|---:|---:|---:|
+| **L01 `gemm_bias_act_deepgemm_fp8`** (SiLU) | `4096×12288×3072` | `4.20 ms` | **`73.7 TFLOPS`** | `0.00166` (PASS) |
+| **L02 `gemm_adaln_residual_deepgemm_fp8`** (AdaLN+Res) | `4096×3072×3072` | `1.06 ms` | **`73.1 TFLOPS`** | `0.00164` (PASS) |
+| **L06 `gemm_swiglu_hadamard_quant_deepgemm_fp8`** (Dual-GEMM→FP8) | `4096×8192×3072` | `6.35 ms` | **`65.0 TFLOPS`** | `0.0260` (FP8 floor) |
+| **L13 `gemm_qkv_sage_prep_deepgemm_fp8`** (7-in-1→BHSD Sage) | `4096×9216×3072` | `2.77 ms` | **`83.6 TFLOPS`** | `Q=0.0065, V=0.025` |
+
+### 7. L14 GQA-Shared Split-KV FlashDecoding (`Sq = 1`, `0` VGPR Spills)
 
 | Decode Scenario (`D = 128`) | Naive Decode | Split-KV BF16 (`GB/s`) | Split-KV Sage INT8-K/FP8-V (2× Less VRAM) | Speedup vs Naive |
 |---|---:|---:|---:|---:|
 | **Qwen4/Ink2 `B=1, GQA 32:8, S=16K`** | `5.849 ms` | `0.248 ms (270.7 GB/s)` | **`0.208 ms`** (`161.5 GB/s`) | **`28.2×`** |
 | **Qwen4/Ink2 `B=1, GQA 32:8, S=32K`** | `13.046 ms` | `0.523 ms (256.6 GB/s)` | **`0.397 ms`** (`169.1 GB/s`) | **`32.9×`** |
 | **Batch=4 `B=4, GQA 32:8, S=8K`** | `2.863 ms` | `0.513 ms (261.4 GB/s)` | **`0.390 ms`** (`172.2 GB/s`) | **`7.35×`** |
+
+### 8. L15 Bandwidth-Saturating Decode GEMV (`M = 1..8`, `15_gemv_decode.hpp`, `0` Spills)
+
+*(Hardware `v_cvt_pk_f32_fp8` + `v_dot2_f32_f16`, `N = 12288, K = 4096` = 100 MB BF16 weight matrix)*
+
+| Format | `M = 1` Latency | `M = 1` Eff. BW | Speedup vs `smallM_32` WMMA | Speedup vs BF16 GEMV | `M = 1` Fused Dual-GEMV SwiGLU |
+|---|---:|---:|---:|---:|---:|
+| **BF16 Decode GEMV** | `0.320 ms` | **`314.9 GB/s`** (98.4% peak!) | `1.21×` | `1.00×` | `0.645 ms (312.0 GB/s)` |
+| **DeepGEMM `1×128` FP8 GEMV** | **`0.114 ms`** | **`443.2 GB/s`** *(w/ L3)* | `1.30×` | **`2.81×`** | `0.321 ms (313.2 GB/s)` |
+| **NVFP4 (`1×16`) Decode GEMV** | **`0.063 ms`** | **`450.8 GB/s`** *(w/ L3)* | **`3.73×`** | **`5.09×`** | **`0.185 ms (305.8 GB/s)`** |
+
+### 9. L16 Fused FP16 / BF16 VAE `GroupNorm(G=32) + SiLU` (`16_vae_groupnorm_silu.hpp`, `0` Spills)
+
+| VAE Decoder Stage (`Qwen-Image 2.1 / Z-Image / LTX-2.5`) | Unfused FP32 | **L16 Fused FP16** | Eff. DRAM BW | Speedup vs FP32 | L16 Fused BF16 |
+|---|---:|---:|---:|---:|---:|
+| **Stage 1 (`C=512, 128×128`)** | `0.876 ms` | **`0.075 ms`** | **`444.7 GB/s`** *(LDS/L3)* | **`11.61×`** | `0.079 ms (11.11×)` |
+| **Stage 2 (`C=512, 256×256`)** | `3.236 ms` | **`0.707 ms`** | **`284.8 GB/s`** | **`4.58×`** | `0.698 ms (4.64×)` |
+| **Stage 3 (`C=256, 512×512`)** | `6.024 ms` | **`1.377 ms`** | **`292.3 GB/s`** | **`4.37×`** | `1.383 ms (4.36×)` |
+| **Stage 4 (`C=128, 1024×1024`)** | `12.146 ms` | **`2.758 ms`** | **`292.0 GB/s`** (91% peak!) | **`4.40×`** | `2.759 ms (4.40×)` |
 
 ---
 
