@@ -2,7 +2,7 @@
 
 [![Architecture](https://img.shields.io/badge/AMD-RDNA%204%20(gfx1200%20%2F%20gfx1201)-red)]()
 [![ROCm](https://img.shields.io/badge/ROCm-7.1%2B%20%2F%20HIP%20C%2B%2B17-blue)]()
-[![Zero Spill](https://img.shields.io/badge/VGPR%20Spills-0%20%2F%20307%20Kernels-brightgreen)]()
+[![Zero Spill](https://img.shields.io/badge/VGPR%20Spills-0%20%2F%20448%20Kernels-brightgreen)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 A **header-only**, **100% zero-VGPR-spill** HIP/ROCm kernel library built specifically for **AMD RDNA 4 GPUs** (Radeon RX 9060 XT `gfx1200`, RX 9070 / 9070 XT `gfx1201`).
@@ -48,7 +48,14 @@ rdna4_kernels/
 │   ├── 13_gemm_qkv_sage_prep.hpp             # [L13] 7-in-1 QKV + QK-RMSNorm + RoPE + H128 + INT8 Q/K + 64x1 FP8 V + BHSD (BF16/FP8/DeepGEMM/NVFP4)
 │   ├── 14_flash_decoding_splitkv.hpp         # [L14] GQA-Shared Split-KV FlashDecoding (BF16 & INT8-K/FP8-V KV-Cache, Sq=1)
 │   ├── 15_gemv_decode.hpp                    # [L15] Bandwidth-Saturating Decode GEMV (M=1..8, BF16 / DeepGEMM FP8 / NVFP4 + SwiGLU)
-│   └── 16_vae_groupnorm_silu.hpp             # [L16] Fused FP16/BF16 VAE GroupNorm(G=32) + SiLU + Residual (LDS-cached & 1024²)
+│   ├── 16_vae_groupnorm_silu.hpp             # [L16/L16b] Fused FP16/BF16 VAE GroupNorm(G=32)+SiLU & Spatial RMSNorm+SiLU
+│   └── quant_ops.hpp                         # GPU-Accelerated Zero-Spill DeepGEMM FP8, NVFP4, FWHT & SwiGLU-Quant Ops
+├── csrc/
+│   └── rdna4_ops.hip                         # PyTorch C++/HIP Extension (_rdna4_ops: 141 HIP kernels, 0 VGPR spills)
+├── python/
+│   ├── build_ext.py                          # Direct hipcc builder + automatic VGPR spill checker
+│   ├── bench_qwen_image_21.py                # End-to-End Qwen-Image 2.1 DiT + VAE benchmark (RX 9060 XT)
+│   └── rdna4_kernels/                        # Drop-in PyTorch/Diffusers engine (Linear, VAE, SageAttn, Qwen-Image 2.1)
 ├── benchmarks/
 │   ├── bench_all_fusions.cpp                 # Verification + Fused-vs-Unfused benchmarks for L01–L06 (18 tests)
 │   ├── bench_advanced_fusions.cpp            # Verification + Fused-vs-Unfused benchmarks for L07–L11 (13 tests)
@@ -68,7 +75,7 @@ rdna4_kernels/
 
 ## Silicon-Verified Benchmarks (AMD Radeon RX 9060 XT 16 GB, `gfx1200`, ROCm 7.2)
 
-- **Compiler verification:** `307 / 307` compiled kernels across all 9 benchmark suites = **`0` VGPR spills** (`ScratchSize [bytes/lane]: 0`) via `-Rpass-analysis=kernel-resource-usage`.
+- **Compiler verification:** `307 / 307` C++ benchmark kernels + `141 / 141` PyTorch `_rdna4_ops` HIP kernels = **`448 / 448` kernels with `0` VGPR spills** (`ScratchSize [bytes/lane]: 0`) via `-Rpass-analysis=kernel-resource-usage`.
 - **Correctness verification:** **`44 / 44` fusion/attention/GEMV/VAE tests PASS** + **`152 / 152` base GEMM tests PASS** across 38 shapes.
 
 ### 1. Fused vs Unfused Performance (Levels 01 – 11)
@@ -185,6 +192,32 @@ rdna4_kernels/
 | **Stage 3 (`C=256, 512×512`)** | `6.024 ms` | **`1.377 ms`** | **`292.3 GB/s`** | **`4.37×`** | `1.383 ms (4.36×)` |
 | **Stage 4 (`C=128, 1024×1024`)** | `12.146 ms` | **`2.758 ms`** | **`292.0 GB/s`** (91% peak!) | **`4.40×`** | `2.759 ms (4.40×)` |
 
+### 10. PyTorch Extension (`_rdna4_ops`, 141 Kernels, 0 Spills) & End-to-End `Qwen/Qwen-Image-2.1` (`RX 9060 XT 16 GB`)
+
+*(Tested with PyTorch `2.13.0+rocm7.1` + Diffusers `0.44.0.dev0` on exact HuggingFace `Qwen/Qwen-Image-2.1` configs)*
+
+#### A. PyTorch Op-Level Verification (`python/rdna4_kernels/test_ops.py`)
+
+| Op / Layer | PyTorch ROCm 7.1 Baseline | **RDNA4 `_rdna4_ops`** | Speedup | Accuracy |
+|---|---:|---:|---:|---:|
+| `DeepGEMM Linear 4096×12288×3072` | `4.76 ms` (BF16) | **`3.65 ms`** *(incl. quant)* | **`1.30×`** | `CosSim 0.99934` |
+| `DeepGEMM Decode GEMV M=1, 12288×4096` | `0.380 ms` (BF16) | **`0.166 ms`** | **`2.29×`** | `CosSim 0.99937` |
+| `NVFP4 H128 Decode GEMV M=1, 12288×4096` | `0.384 ms` (BF16) | **`0.059 ms`** | **`6.51×`** | `CosSim 0.99119` |
+| `Turbo SageAttention-2++ (DiT Bidir H24 S=4096)` | `152.49 ms` *(default SDPA)* | **`5.03 ms`** | **`30.29×`** | `CosSim 0.99931` |
+| `Turbo SageAttention-2++ (LLM Causal H32 S=4096)` | `223.74 ms` *(default SDPA)* | **`4.11 ms`** | **`54.45×`** | `CosSim 0.99940` |
+| `L16 Fused FP16 VAE GN+SiLU (128²..1024²)` | `0.73–12.0 ms` (FP32) | **`0.09–3.6 ms`** | **`3.30×–8.31×`** | **`58.5 dB` SQNR** |
+
+#### B. End-to-End `Qwen/Qwen-Image-2.1` VAE (`AutoencoderKLQwenImage21`) & DiT (`QwenImage21Transformer2DModel`)
+
+| Component | Baseline (PyTorch ROCm 7.1) | **RDNA4 Engine** | Speedup | VRAM / Quality |
+|---|---:|---:|---:|---:|
+| **VAE Decode `512×512`** | `4989.1 ms` (FP32) / `260.7 ms` (FP16) | **`207.2 ms`** *(FP16 + 62× L16b RMSNorm+SiLU)* | **`24.08×`** vs FP32 / **`1.26×`** vs FP16 | `44.41 dB` vs FP32 (`53.34 dB` vs FP16) |
+| **VAE Decode `1024×1024`** | **OOM (>16 GB)** (FP32) / `1120.6 ms` (FP16) | **`878.6 ms`** *(FP16 + 62× L16b RMSNorm+SiLU)* | **Fits untiled!** / **`1.28×`** vs FP16 | `53.22 dB` vs FP16 |
+| **DiT `1024×1024` (16L, vs Default SDPA)** | `14,496.8 ms` (BF16, `7.25 GB`) | **`506.4 ms`** *(DeepFP8 + L13 + L12 + 95T-MLP)* | **`28.63×`** | **`3.78 GB` (`1.92×` less)**, `Cos 0.99998` |
+| **DiT `1024×1024` (16L, vs AOTriton FA2)** | `873.4 ms` (BF16+AOTriton, `7.25 GB`) | **`506.4 ms`** *(DeepFP8 + L13 + L12 + 95T-MLP)* | **`1.72×`** | **`3.78 GB` (`1.92×` less)**, `Cos 0.99998` |
+| **DiT `1024×1024` (16L, NVFP4 Ultra-Low VRAM)** | `873.4 ms` (BF16+AOTriton, `7.25 GB`) | **`790.1 ms`** *(NVFP4 H128 + L12 Sage)* | **`1.11×`** | **`2.18 GB` (`3.33×` less!)**, `Cos 0.99993` |
+| **DiT `1024×1024` (REAL Full 32L 7B)** | ~`1747 ms` *(OOM w/ act+VAE in 16 GB)* | **`1016.1 ms/step`** *(40 steps + VAE = **41.5 s**!)* | **`1.72×` / `28.5×`** | **`7.15 GB` model / `12.48 GB` peak** (`3.5 GB` spare!) |
+
 ---
 
 ## Key RDNA 4 (`gfx1200`) Engineering Techniques Used
@@ -208,6 +241,27 @@ cmake --build build
 ./build/bench_all_fusions       # L01–L06 (18 tests)
 ./build/bench_advanced_fusions  # L07–L11 (13 tests)
 ./build/bench_quant_accuracy    # FP32 vs BF16 vs DeepGEMM vs NVFP4 accuracy
+
+# Build PyTorch C++/HIP Extension (_rdna4_ops: 141 kernels, 0 VGPR spills)
+python python/build_ext.py
+PYTHONPATH=python python python/rdna4_kernels/test_ops.py
+
+# End-to-End Qwen-Image 2.1 Benchmark (DiT + VAE)
+MIOPEN_FIND_MODE=FAST TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 \
+  PYTHONPATH=python python python/bench_qwen_image_21.py
+```
+
+### PyTorch / Diffusers Usage Example (`Qwen-Image 2.1`)
+```python
+import rdna4_kernels as r4
+
+# 1. Accelerate QwenImage21Transformer2DModel (DeepGEMM FP8 + L13 7-in-1 + L12 Turbo Sage + 95T MLP)
+r4.optimize_qwen_image_21_transformer(pipe.transformer, mode="deepgemm_fp8", use_sage_attn=True)
+# Or ultra-low-VRAM 4-bit mode (3.33x less VRAM):
+# r4.optimize_qwen_image_21_transformer(pipe.transformer, mode="nvfp4", use_sage_attn=True)
+
+# 2. Accelerate AutoencoderKLQwenImage21 (FP16 + 62x L16b Fused Spatial RMSNorm+SiLU)
+r4.optimize_qwen_image_21_vae(pipe.vae, dtype=torch.float16)
 ```
 
 ### Header-Only Usage Example
