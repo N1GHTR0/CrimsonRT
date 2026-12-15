@@ -2870,6 +2870,131 @@ void nvfp4_gemm_128x256x32_16w_dbl_lds(const uint8_t* __restrict__ A, const uint
         }
 }
 
+// --- NVFP4 V3: 128x256x64 sgl + register prefetch, 16w (48KB LDS, uint64 micro-blocks, 155 VGPR, 8w/SIMD, 0 spill!) ---
+template <int GROUP_M>
+__global__ __launch_bounds__(512, 2)
+void nvfp4_gemm_128x256x64_16w_pref(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B,
+                                    const uint8_t* __restrict__ sA_sc, const uint8_t* __restrict__ sB_sc,
+                                    uint16_t* __restrict__ C, int M, int N, int K, float gscale) {
+    constexpr int BM = 128, BN = 256, BK = 64;
+    __shared__ v4u sA[BM][8];
+    __shared__ v4u sB[BN][8];
+
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, half = lane >> 4, idx = lane & 15;
+    int gm = (M + BM - 1) / BM, gn = (N + BN - 1) / BN;
+    int tm, tn; cta_swizzle_snake(gm, gn, GROUP_M, tm, tn);
+    int bm = tm * BM, bn = tn * BN;
+
+    int wm = (wid >> 2) * 32, wn = (wid & 3) * 64;
+    v8f acc[2][4];
+    #pragma unroll
+    for (int i = 0; i < 2; i++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++) acc[i][j] = {0,0,0,0,0,0,0,0};
+
+    int lrow0 = tid >> 2, lmb = tid & 3;
+    int rbytes = K >> 1, nmb = K >> 4;
+    int rA  = min(bm + lrow0, M - 1);
+    int rB0 = min(bn + lrow0, N - 1);
+    int rB1 = min(bn + lrow0 + 128, N - 1);
+
+    const uint64_t* pA  = reinterpret_cast<const uint64_t*>(A + (size_t)rA  * rbytes) + lmb;
+    const uint64_t* pB0 = reinterpret_cast<const uint64_t*>(B + (size_t)rB0 * rbytes) + lmb;
+    const uint64_t* pB1 = reinterpret_cast<const uint64_t*>(B + (size_t)rB1 * rbytes) + lmb;
+    const uint8_t* pSA  = sA_sc + (size_t)rA  * nmb + lmb;
+    const uint8_t* pSB0 = sB_sc + (size_t)rB0 * nmb + lmb;
+    const uint8_t* pSB1 = sB_sc + (size_t)rB1 * nmb + lmb;
+
+    int c0 = lmb * 2, c1 = lmb * 2 + 1;
+    int swzA0  = c0 ^ (lrow0 & 7),         swzA1  = c1 ^ (lrow0 & 7);
+    int swzB10 = c0 ^ ((lrow0 + 128) & 7), swzB11 = c1 ^ ((lrow0 + 128) & 7);
+
+    int ar0 = wm + idx, ar1 = wm + 16 + idx;
+    int br0 = wn + idx, br1 = wn + 16 + idx, br2 = wn + 32 + idx, br3 = wn + 48 + idx;
+
+    auto unpack_and_store = [&](uint64_t vA, uint64_t vB0, uint64_t vB1,
+                                uint8_t sa, uint8_t sb0, uint8_t sb1) {
+        _Float16 fsa  = e4m3_to_f16_hw(sa);
+        _Float16 fsb0 = e4m3_to_f16_hw(sb0);
+        _Float16 fsb1 = e4m3_to_f16_hw(sb1);
+        sA[lrow0][swzA0]        = unpack_nvfp4_to_f16v4u((uint32_t)vA,          fsa);
+        sA[lrow0][swzA1]        = unpack_nvfp4_to_f16v4u((uint32_t)(vA >> 32),  fsa);
+        sB[lrow0][swzA0]        = unpack_nvfp4_to_f16v4u((uint32_t)vB0,         fsb0);
+        sB[lrow0][swzA1]        = unpack_nvfp4_to_f16v4u((uint32_t)(vB0 >> 32), fsb0);
+        sB[lrow0 + 128][swzB10] = unpack_nvfp4_to_f16v4u((uint32_t)vB1,         fsb1);
+        sB[lrow0 + 128][swzB11] = unpack_nvfp4_to_f16v4u((uint32_t)(vB1 >> 32), fsb1);
+    };
+
+    int num_k = K / BK;
+    {
+        uint64_t vA = pA[0], vB0 = pB0[0], vB1 = pB1[0];
+        uint8_t sa = pSA[0], sb0 = pSB0[0], sb1 = pSB1[0];
+        unpack_and_store(vA, vB0, vB1, sa, sb0, sb1);
+    }
+    __syncthreads();
+
+    auto compute_k64 = [&]() {
+        #pragma unroll
+        for (int ks = 0; ks < 4; ks += 2) {
+            v8h a0[2], b0[4], a1[2], b1[4];
+            int k0 = ks * 2 + half, k1 = (ks + 1) * 2 + half;
+            a0[0] = *reinterpret_cast<const v8h*>(&sA[ar0][k0 ^ (ar0 & 7)]);
+            b0[0] = *reinterpret_cast<const v8h*>(&sB[br0][k0 ^ (br0 & 7)]);
+            b0[1] = *reinterpret_cast<const v8h*>(&sB[br1][k0 ^ (br1 & 7)]);
+            a0[1] = *reinterpret_cast<const v8h*>(&sA[ar1][k0 ^ (ar1 & 7)]);
+            b0[2] = *reinterpret_cast<const v8h*>(&sB[br2][k0 ^ (br2 & 7)]);
+            b0[3] = *reinterpret_cast<const v8h*>(&sB[br3][k0 ^ (br3 & 7)]);
+            __builtin_amdgcn_sched_barrier(0);
+            acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0[0], b0[0], acc[0][0]);
+            a1[0] = *reinterpret_cast<const v8h*>(&sA[ar0][k1 ^ (ar0 & 7)]);
+            acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0[0], b0[1], acc[0][1]);
+            b1[0] = *reinterpret_cast<const v8h*>(&sB[br0][k1 ^ (br0 & 7)]);
+            acc[0][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0[0], b0[2], acc[0][2]);
+            b1[1] = *reinterpret_cast<const v8h*>(&sB[br1][k1 ^ (br1 & 7)]);
+            acc[0][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0[0], b0[3], acc[0][3]);
+            a1[1] = *reinterpret_cast<const v8h*>(&sA[ar1][k1 ^ (ar1 & 7)]);
+            acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0[1], b0[0], acc[1][0]);
+            b1[2] = *reinterpret_cast<const v8h*>(&sB[br2][k1 ^ (br2 & 7)]);
+            acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0[1], b0[1], acc[1][1]);
+            b1[3] = *reinterpret_cast<const v8h*>(&sB[br3][k1 ^ (br3 & 7)]);
+            acc[1][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0[1], b0[2], acc[1][2]);
+            acc[1][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0[1], b0[3], acc[1][3]);
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll
+            for (int i = 0; i < 2; i++)
+                #pragma unroll
+                for (int j = 0; j < 4; j++)
+                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1[i], b1[j], acc[i][j]);
+        }
+    };
+
+    for (int kt = 0; kt < num_k - 1; kt++) {
+        int off = (kt + 1) * 4;
+        uint64_t vA = pA[off], vB0 = pB0[off], vB1 = pB1[off];
+        uint8_t sa = pSA[off], sb0 = pSB0[off], sb1 = pSB1[off];
+        __builtin_amdgcn_sched_barrier(0);
+        compute_k64();
+        __syncthreads();
+        unpack_and_store(vA, vB0, vB1, sa, sb0, sb1);
+        __syncthreads();
+    }
+    compute_k64();
+
+    #pragma unroll
+    for (int i = 0; i < 2; i++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            int col = bn + wn + j * 16 + idx;
+            if (col < N) {
+                #pragma unroll
+                for (int r = 0; r < 8; r++) {
+                    int row = bm + wm + i * 16 + half * 8 + r;
+                    if (row < M) C[(size_t)row * N + col] = float_to_bf16_rn(acc[i][j][r] * gscale);
+                }
+            }
+        }
+}
+
 // --- NVFP4 V2-B: 256x256x64 sgl 16w (Global->LDS FP16 unpack, 64KB LDS, 0 spill -> 68-70.4 TFLOPS!) ---
 template <int GROUP_M>
 __global__ __launch_bounds__(512, 1)
@@ -3219,9 +3344,10 @@ inline void gemm_nvfp4(const uint8_t* A_fp4, const uint8_t* B_fp4,
         dim3 grid((N + 127) / 128, (M + 63) / 64);
         if (!k_tail128) nvfp4_gemm_smallM_128x128_4w<64, false><<<grid, 128, 0, stream>>>(A_fp4, B_fp4, scaleA, scaleB, C, M, N, K, global_scale);
         else            nvfp4_gemm_smallM_128x128_4w<64, true> <<<grid, 128, 0, stream>>>(A_fp4, B_fp4, scaleA, scaleB, C, M, N, K, global_scale);
-    } else if (K % 64 == 0 && M >= 256 && N >= 256 && ((K % 4096 == 0) || (M >= 2048 && N >= 2048))) {
-        dim3 grid((N + 255) / 256, (M + 255) / 256);
-        nvfp4_gemm_256x256x64_16w_sgl_lds<4><<<grid, 512, 0, stream>>>(A_fp4, B_fp4, scaleA, scaleB, C, M, N, K, global_scale);
+    } else if (K % 64 == 0 && N >= 256 && ctas_128x256 >= 16) {
+        // V3 128x256x64 uint64 micro-block prefetch (155 VGPR, 8w/SIMD, 0 spill -> +15-48% over 256x256 sgl!)
+        dim3 grid((N + 255) / 256, (M + 127) / 128);
+        nvfp4_gemm_128x256x64_16w_pref<8><<<grid, 512, 0, stream>>>(A_fp4, B_fp4, scaleA, scaleB, C, M, N, K, global_scale);
     } else if (K % 32 == 0 && N >= 256 && ctas_128x256 >= 16) {
         dim3 grid((N + 255) / 256, (M + 127) / 128);
         nvfp4_gemm_128x256x32_16w_dbl_lds<4><<<grid, 512, 0, stream>>>(A_fp4, B_fp4, scaleA, scaleB, C, M, N, K, global_scale);
