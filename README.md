@@ -216,7 +216,9 @@ rdna4_kernels/
 | **DiT `1024×1024` (8L Exact Lossless Pure-HIP)** | `440.1 ms` (BF16+AOTriton) | **`221.0 ms`** *(PerCh AdaLN + Zero-Copy L13 + L12-FP8)* | **`1.99×`** | **`Cos 0.99999`** (`0` PyTorch compute ops!) |
 | **DiT `1024×1024` (16L, NVFP4 Ultra-Low VRAM)** | `873.4 ms` (BF16+AOTriton, `7.25 GB`) | **`790.1 ms`** *(NVFP4 H128 + L12 Sage)* | **`1.11×`** | **`2.18 GB` (`3.33×` less!)**, `Cos 0.99993` |
 | **DiT `1024×1024` (REAL Full 32L 7B — 40-Step Base)** | ~`1747 ms` *(OOM w/ act+VAE in 16 GB)* | **`883.8 ms/step`** *(40 steps + VAE = **36.2 s**!)* | **`1.98×` / `32.8×`** | **`7.27 GB` model / `12.44 GB` peak** (`3.6 GB` spare!) |
-| **DiT `1024×1024` (`Qwen-Image-2.1-Turbo` 8-Step)** | ~`14.9 s` *(AOTriton)* / `~233 s` *(default)* | **`~7.95 s TOTAL`** *(8 exact steps + FP16/L16b VAE!)* | **`1.88×` / `29.3×`** | **`Cos 0.99999`** for ANY prompt length (`53, 89, 128`) |
+| **DiT `1024×1024` (`Qwen-Image-2.1-Turbo` 8-Step, REAL WEIGHTS)** | `61.3 s` *(BF16 offload)* / `~233 s` *(default)* | **`8.57 s TOTAL`** *(DiT `7.55 s` + VAE `1.02 s`)* | **`7.1×`–`27×`** | **`36.84 dB PSNR` / `0.9863 SSIM`**, `Peak 13.0 GB` |
+| **DiT `1024×1024` (`Qwen-Image-2.1-Turbo` NVFP4, REAL WEIGHTS)** | `61.3 s` *(BF16 offload)* | **`13.29 s TOTAL`** *(DiT `12.35 s` + VAE `0.93 s`)* | **`4.6×`** | **`4.86 GB` model / `5.53 GB` peak**, `26.10 dB PSNR` |
+| **VAE `1024×1024` (REAL WEIGHTS vs Exact FP32 VAE)** | `1127 ms` BF16 (`54.13 dB`) / `1121 ms` FP16 (`63.06 dB`) | **`885.1 ms`** *(FP16 + 62× L16b RMSNorm+SiLU)* | **`1.28×`** vs FP16 | **`63.19 dB PSNR` / `0.99989 SSIM`** *(+9.1 dB vs BF16!)* |
 | **DiT `1024×1024` (40-Step Base + `AdaLNCache`)** | ~`71.0 s` (40 steps+VAE AOTriton) | **`30.3 ms`** cache hit → **`17.5–20.9 s`** *(40 steps+VAE)* | **`3.5×–4.2×`** vs AOTriton | Opt-in First-Block / AdaLN Residual Cache |
 
 ---
