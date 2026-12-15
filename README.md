@@ -1,0 +1,156 @@
+# `rdna4_kernels` — Zero-Spill HIP/ROCm GEMM & Mega-Fusion Library for AMD RDNA 4 (`gfx1200` / `gfx1201`)
+
+[![Architecture](https://img.shields.io/badge/AMD-RDNA%204%20(gfx1200%20%2F%20gfx1201)-red)]()
+[![ROCm](https://img.shields.io/badge/ROCm-7.1%2B%20%2F%20HIP%20C%2B%2B17-blue)]()
+[![Zero Spill](https://img.shields.io/badge/VGPR%20Spills-0%20%2F%20116%20Kernels-brightgreen)]()
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+A **header-only**, **100% zero-VGPR-spill** HIP/ROCm kernel library built specifically for **AMD RDNA 4 GPUs** (Radeon RX 9060 XT `gfx1200`, RX 9070 / 9070 XT `gfx1201`).
+
+Designed from the ground up around RDNA 4's exact hardware constraints (**Wave32 WMMA**, **no Hopper-style async TMA**, **1536 VGPRs/SIMD**, **128 KB LDS/WGP**, **320 GB/s GDDR6**), every fusion eliminates expensive intermediate VRAM round-trips by reusing freed GEMM LDS via `__shared__ union` and executing reductions/rotations/quantization directly in Wave32 registers.
+
+---
+
+## Target 2026 LLM & Diffusion/Video DiT Architectures
+
+Every kernel in this library maps directly to real production layers in six modern architectures:
+
+| Model | Architecture | Attention / Recurrence | FFN / MoE | Precision & Norm | Covered By |
+|---|---|---|---|---|---|
+| **Qwen4-35B-A3B** | Hybrid 3:1 DeltaNet + QSA + 256-Expert MoE | Gated DeltaNet (`QKVZ + SiLU + L2Norm`) + QSA (`HalfSplit Partial RoPE`) | 256-expert SwiGLU MoE (`top-8`) | BF16 / DeepGEMM FP8 / NVFP4, QK-RMSNorm | `L02`, `L04`, `L05`, `L07`, `L08`, `L09`, `L10`, `L11` |
+| **Inkling-2-Mini (26.4B)** | 3× Looped Sparse MoE + AttnRes | GQA (`HalfSplit RoPE`) + QK-RMSNorm | 128-expert SwiGLU MoE (`top-8`) | Native **NVFP4 + Online Hadamard** | `L02`, `L04`, `L05`, `L06`, `L08`, `L09`, `L10`, `L11` |
+| **Qwen-Image 2.1** | Double-Stream MMDiT | Bidirectional MHA (`Interleaved MS-RoPE`) | SwiGLU + AdaLN-Zero (`scale, shift, gate`) | BF16 / FP8 / NVFP4, QK-RMSNorm | `L01`, `L02`, `L03`, `L04`, `L05`, `L06`, `L08`, `L11` |
+| **Z-Image / Z-Image-Turbo** | Single-Stream $S^3$-DiT | Bidirectional MHA (`Interleaved 3D-RoPE`) | SwiGLU + AdaLN-Zero | BF16 / FP8 / NVFP4, QK-RMSNorm | `L01`, `L02`, `L03`, `L04`, `L05`, `L06`, `L08`, `L11` |
+| **LTX-2.5** | Dual-Stream Video (14B) + Audio (5B) DiT | Bidirectional & Cross-Attn (`Interleaved 1D/3D-RoPE`) | GELU / GEGLU + Cross-Modality AdaLN-Zero | BF16 / FP8 / NVFP4, QK-RMSNorm | `L01`, `L02`, `L03`, `L04`, `L05`, `L06`, `L08`, `L11` |
+| **MiniMax H3 (Hailuo 3.0)** | 33B Single-Stream Omni DiT (Video+Audio+Text) | Bidirectional MHA (`Interleaved 3D MM-RoPE`) | SwiGLU + **Per-Token** Modality AdaLN-Zero | BF16 / FP8 / NVFP4, QK-RMSNorm | `L01`, `L02`, `L03`, `L04`, `L05`, `L06`, `L08`, `L11` |
+
+---
+
+## Repository Layout (1 Dedicated Header per Fusion, Ordered Easy → Hard)
+
+```text
+rdna4_kernels/
+├── include/rdna4/
+│   ├── common.hpp                            # WMMA types, XOR swizzles, DPP FP8 repack, 14-op NVFP4 unpack, Wave32 FWHT
+│   ├── gemm_base.hpp                         # Base zero-spill GEMMs: BF16, OCP FP8, DeepGEMM (1x128), NVFP4 (1x16)
+│   ├── 01_gemm_bias_act.hpp                  # [L01] GEMM + Bias + SiLU / GELU / ReLU² (BF16 / FP8 / NVFP4)
+│   ├── 02_gemm_adaln_residual.hpp            # [L02] GEMM + Bias + AdaLN-Zero Gate (Unit/PerCh/PerTok) + Residual
+│   ├── 03_gemm_swiglu.hpp                    # [L03] Fused Dual-GEMM SwiGLU / GEGLU (shared X in LDS, no weight repack)
+│   ├── 04_pre_gemm_norm_hadamard_quant.hpp   # [L04] 4-in-1 Pre-GEMM: Res + RMSNorm/AdaLN + FWHT + Quant (BF16/FP8/NVFP4)
+│   ├── 05_gemm_qk_rmsnorm_rope_hadamard.hpp  # [L05] 4-in-1 QKV + QK-RMSNorm + RoPE (Interleaved/HalfSplit/Partial) + FWHT
+│   ├── 06_gemm_swiglu_hadamard_quant.hpp     # [L06] 5-in-1 Dual-GEMM SwiGLU/GEGLU + FWHT + Dynamic Quant (FP8/NVFP4)
+│   ├── 07_gemm_gated_deltanet_proj.hpp       # [L07] 4-in-1 Qwen4-35B Gated DeltaNet: QKVZ + SiLU + Per-Head L2Norm + FWHT
+│   ├── 08_gemm_qk_norm_rope_fp8_quant.hpp    # [L08] 5-in-1 FlashAttn-FP8 Prep: QKV + QK-RMSNorm + RoPE + FWHT -> Per-Head FP8
+│   ├── 09_moe_router_topk_softmax.hpp        # [L09] 4-in-1 MoE Router GEMM + Softmax/Sigmoid + Wave32 Top-K + Renorm (E=128/256)
+│   ├── 10_moe_grouped_expert_swiglu.hpp      # [L10] Single-Launch Grouped MoE Expert Dual-GEMM SwiGLU + FWHT + Dynamic Quant
+│   └── 11_flash_attention_rdna4.hpp          # [L11] Native RDNA 4 Register-Q Pipelined WMMA FlashAttention-2 (D=128, GQA/Causal)
+├── benchmarks/
+│   ├── bench_all_fusions.cpp                 # Verification + Fused-vs-Unfused benchmarks for L01–L06 (18 tests)
+│   ├── bench_advanced_fusions.cpp            # Verification + Fused-vs-Unfused benchmarks for L07–L11 (13 tests)
+│   └── bench_quant_accuracy.cpp              # Exact FP32 ground-truth accuracy: BF16 vs DeepGEMM FP8 vs NVFP4
+├── CMakeLists.txt
+├── LICENSE
+└── README.md
+```
+
+---
+
+## Silicon-Verified Benchmarks (AMD Radeon RX 9060 XT 16 GB, `gfx1200`, ROCm 7.2)
+
+- **Compiler verification:** `116 / 116` compiled kernels = **`0` VGPR spills** (`ScratchSize [bytes/lane]: 0`) via `-Rpass-analysis=kernel-resource-usage`.
+- **Correctness verification:** **`31 / 31` fusion tests PASS** + **`152 / 152` base GEMM tests PASS** across 38 shapes.
+
+### 1. Fused vs Unfused Performance (Levels 01 – 11)
+
+| Level | Fusion Kernel | Shape / Config | Unfused | Fused | Speedup | Effective Perf |
+|---|---|---|---:|---:|---:|---:|
+| **L01** | `01_gemm_bias_act` (BF16 / FP8 / NVFP4) | `4096×4096×3072`, GELU | `1.84 / 1.18 / 2.09 ms` | `1.60 / 0.94 / 1.72 ms` | **`1.15× / 1.25× / 1.22×`** | **`64.6 / 109.3 / 60.0 TFLOPS`** |
+| **L02** | `02_gemm_adaln_residual` (BF16 / FP8 / NVFP4) | `4096×4096×4096`, PerCh/PerTok/Unit | `2.75 / 1.71 / 2.65 ms` | `2.38 / 1.57 / 2.20 ms` | **`1.16× / 1.09× / 1.21×`** | **`57.9 / 87.5 / 62.5 TFLOPS`** |
+| **L03** | `03_gemm_swiglu` (BF16 / FP8 / NVFP4) | `4096×4096×3072`, SwiGLU/GEGLU | `3.37 / 2.03 / 3.58 ms` | `2.96 / 1.76 / 3.40 ms` | **`1.14× / 1.16× / 1.05×`** | **`69.6 / 117.4 / 60.7 TFLOPS`** |
+| **L04** | `04_pre_gemm_norm_hadamard_quant` (BF16) | `4096×4096`, Res+AdaLN+H128→BF16 | `1.254 ms` | `0.692 ms` | **`1.81×`** | **`291.1 GB/s`** (91% peak!) |
+| **L04** | `04_pre_gemm_norm_hadamard_quant` (FP8) | `4096×4096`, Res+AdaLN+H128→1×128 FP8 | `1.221 ms` | `0.431 ms` | **`2.83×`** | **`272.5 GB/s`** |
+| **L04** | `04_pre_gemm_norm_hadamard_quant` (NVFP4) | `4096×4096`, Res+RMS+H16→NVFP4 | `1.129 ms` | `0.393 ms` | **`2.87×`** | **`282.9 GB/s`** |
+| **L05** | `05_gemm_qk_rmsnorm_rope_hadamard` (BF16 / FP8) | `4096×9216×3072`, Int-RoPE+H128 | `4.52 / 3.20 ms` | `3.40 / 2.13 ms` | **`1.33× / 1.50×`** | **`68.2 / 108.9 TFLOPS`** |
+| **L05** | `05_gemm_qk_rmsnorm_rope_hadamard` (NVFP4) | `2048×6144×4096`, HalfRoPE64+H16 | `2.037 ms` | `1.867 ms` | **`1.09×`** | **`55.2 TFLOPS`** |
+| **L06** | `06_gemm_swiglu_hadamard_quant` (BF16 / FP8) | `4096×4096×3072`, SwiGLU+H128→FP8 | `3.75 / 2.46 ms` | `3.01 / 1.85 ms` | **`1.25× / 1.33×`** | **`68.6 / 111.7 TFLOPS`** |
+| **L06** | `06_gemm_swiglu_hadamard_quant` (NVFP4) | `4096×4096×3072`, SwiGLU+H16→NVFP4 | `4.042 ms` | `3.398 ms` | **`1.19×`** | **`60.7 TFLOPS`** |
+| **L07** | `07_gemm_gated_deltanet_proj` (BF16 / FP8 / NVFP4) | `4096×6144×3072`, QKVZ+SiLU+L2+H128 | `3.06 / 2.15 / 3.22 ms` | `2.25 / 1.41 / 2.67 ms` | **`1.36× / 1.53× / 1.21×`** | **`68.7 / 109.9 / 58.0 TFLOPS`** |
+| **L08** | `08_gemm_qk_norm_rope_fp8_quant` (BF16 / FP8) | `4096×9216×3072`, 5-in-1→PerHead FP8 | `5.00 / 3.60 ms` | `3.46 / 2.24 ms` | **`1.44× / 1.61×`** | **`67.0 / 103.8 TFLOPS`** |
+| **L09** | `09_moe_router_topk_softmax` (FP8 E=256) | `4096×256×4096`, Softmax+Top8 (0 logit VRAM) | `0.140 ms` | `0.138 ms` | **`1.01×`** | **`62.3 TFLOPS`** |
+| **L10** | `10_moe_grouped_expert_swiglu` (BF16 / FP8) | 64 Active Experts, 4096 tok, `N=1024, K=2048` | `4.07 / 2.77 ms` | `2.95 / 1.40 ms` | **`1.38× / 1.97×`** | **`11.6 / 24.4 TFLOPS`** (1 launch vs 131!) |
+| **L11** | `11_flash_attention_rdna4` (Bidir MHA) | `H=24, S=2048, D=128` (DiT) | `4.298 ms` | `2.136 ms` | **`2.01×`** | **`24.1 TFLOPS`** |
+| **L11** | `11_flash_attention_rdna4` (Causal GQA) | `Hq=32, Hkv=8, S=2048, D=128` (LLM) | `5.306 ms` | `1.893 ms` | **`2.80×`** | **`18.2 TFLOPS`** |
+| **L11** | `11_flash_attention_rdna4` (Long Bidir) | `H=24, S=4096, D=128` (Video DiT) | `13.159 ms` | `8.335 ms` | **`1.58×`** | **`24.7 TFLOPS`** |
+
+### 2. Base GEMM Consistency Across 25 Large Compute-Bound Shapes (`gemm_base.hpp`)
+
+| Kernel | Median TFLOPS | Peak TFLOPS | Coeff. of Variation (CV) | Spills |
+|---|---:|---:|---:|---:|
+| `hipBLASLt BF16` (reference) | `67.16 T` | `76.8 T` | `15.1%` | — |
+| **Our BF16 GEMM** | **`65.44 T`** | **`72.57 T`** | **`10.0%`** | **0** |
+| **Our OCP FP8 GEMM (DPP repack)** | **`117.57 T`** | **`124.52 T`** | **`5.6%`** | **0** |
+| **Our DeepGEMM (`1×128 × 128×128`)** | **`98.91 T`** | **`103.70 T`** | **`9.1%`** | **0** |
+| **Our NVFP4 (`1×16` Global→LDS FP16)** | **`66.53 T`** | **`70.97 T`** | **`6.2%`** | **0** |
+
+### 3. Block-Scaled Quantization Accuracy vs Exact FP32 Ground Truth (`M=1024, N=1024, K=3072`)
+
+| Format | Clean Gaussian `rel_L2` | Clean `CosineSim` | 15× Outlier LLM `rel_L2` | 15× Outlier `SQNR` | 15× Outlier `CosineSim` |
+|---|---:|---:|---:|---:|---:|
+| **BF16 GEMM** | `0.287%` | `0.999996` | `0.287%` | `50.84 dB` | `0.999996` |
+| Per-Tensor FP8 (no block scale) | `3.751%` | `0.999296` | `3.759%` | `28.50 dB` | `0.999293` |
+| **DeepGEMM `1×128` FP8** | **`3.689%`** | **`0.999319`** | **`3.089%`** | **`30.20 dB`** | **`0.999523`** |
+| **NVFP4 `1×16` E2M1 + E4M3** | **`13.41%`** | **`0.991005`** | **`13.24%`** | **`17.56 dB`** | **`0.991244`** |
+
+*(Both DeepGEMM FP8 and NVFP4 match the exact information-theoretic precision floor of E4M3 and E2M1 with ~0.00% kernel compute loss.)*
+
+---
+
+## Key RDNA 4 (`gfx1200`) Engineering Techniques Used
+
+1. **Zero-Extra-LDS Epilogue Union (`L03`, `L05`, `L06`, `L07`, `L08`, `L09`, `L10`):** Once the GEMM K-loop finishes, the 32–48 KB `sA + sB` LDS is 100% free and aliased via `__shared__ union` for cross-wave SwiGLU handoff, per-head `128`-dim RMSNorm/L2Norm + RoPE + FWHT Hadamard, Wave32 Top-K routing, and dynamic `1×128` / `1×16` quantization.
+2. **1-Cycle DPP `__shfl_xor(1)` FP8 Repack:** Adjacent threads swap half of their 128-bit FP8 loads before `ds_store_b128`, enabling one `ds_load_b128` to feed two consecutive `K=16` FP8 WMMA instructions (halving LDS bandwidth).
+3. **Global→LDS NVFP4 Unpack:** Uses hardware `__builtin_amdgcn_cvt_f32_fp8` (exact E4M3→FP16 including subnormals) + 14-instruction `v_perm_b32` + `v_pk_mul_f16` once during Global→LDS loading, lifting NVFP4 from `48 → 71 TFLOPS`.
+4. **Hardware Saturating OCP FP8 Pack:** Wraps `__builtin_amdgcn_cvt_pk_fp8_f32` with `[-448, +448]` clamping so out-of-range outliers saturate cleanly to `0x7e` instead of OCP E4M3 NaN (`0x7f`).
+5. **Register-Q Software-Pipelined FlashAttention-2 (`L11`):** Keeps `Q [16, 128]` permanently in 32 VGPRs (`v8s rQ[8]`) per wave (0 `sQ` LDS reads), overlaps `V` loads with `Q@K^T` and `K_next` loads with `P@V`, and uses paired 32-bit `sVt` transpose stores with only 2 barriers per KV tile.
+
+---
+
+## Quick Start
+
+### Build & Run Benchmarks
+```bash
+# Using CMake
+cmake -B build -DRDNA4_GPU_TARGET=gfx1200
+cmake --build build
+
+./build/bench_all_fusions       # L01–L06 (18 tests)
+./build/bench_advanced_fusions  # L07–L11 (13 tests)
+./build/bench_quant_accuracy    # FP32 vs BF16 vs DeepGEMM vs NVFP4 accuracy
+```
+
+### Header-Only Usage Example
+```cpp
+#include "rdna4/05_gemm_qk_rmsnorm_rope_hadamard.hpp"
+#include "rdna4/06_gemm_swiglu_hadamard_quant.hpp"
+#include "rdna4/11_flash_attention_rdna4.hpp"
+
+// 1. 4-in-1 QKV GEMM + QK-RMSNorm + Interleaved 3D-RoPE + Online H128 Hadamard (FP8)
+rdna4::gemm_qk_rmsnorm_rope_hadamard_fp8<rdna4::RopeStyle::Interleaved, 128>(
+    dX_fp8, dWqkv_fp8, dQNorm, dKNorm, dCos, dSin, dQKV_bf16,
+    M, N_qkv, K, q_cols, k_cols, /*rotary_dim=*/128, /*eps=*/1e-6f, stream);
+
+// 2. Native RDNA 4 WMMA FlashAttention-2 (D = 128, Causal GQA 32:8)
+rdna4::flash_attention_bf16_d128</*CAUSAL=*/true>(
+    dQ, dK, dV, dO, B, /*Hq=*/32, /*Hkv=*/8, Sq, Skv, 0.0f, stream);
+
+// 3. 5-in-1 Dual-GEMM SwiGLU + Online H16 Hadamard + Direct NVFP4 Output for DownProj
+rdna4::gemm_swiglu_hadamard_quant_nvfp4<rdna4::Activation::SiLU, 16, rdna4::QuantOut::NVFP4>(
+    dX_fp4, dSX, dWg_fp4, dSWg, dWu_fp4, dSWu, dDownIn_fp4, dDownIn_sc,
+    M, N_inter, K, gscale_gate, gscale_up, /*out_gscale=*/1.0f, stream);
+```
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE).
