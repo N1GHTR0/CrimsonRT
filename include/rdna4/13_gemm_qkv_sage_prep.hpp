@@ -641,7 +641,7 @@ void qkv_sage_prep_nvfp4_128x128x32(
         Q_q, sQ, K_q, sK, V_fp8, sV, M, q_cols, k_cols, rotary_dim, eps);
 }
 
-// ---- L13-DeepGEMM-FP8: 128x128x64 dbl 8w (32.5KB LDS union, 0 spill -> 7-in-1 Block-Scaled FP8 QKV!) ----
+// ---- L13-DeepGEMM-FP8: 128x128x64 dbl 8w (EXACT 32,768B LDS union, 0 spill -> 7-in-1 Block-Scaled FP8 QKV!) ----
 template <RopeStyle ROPE, QKQuantMode QMODE, int HAD_SIZE, int GROUP_M = 8>
 __global__ __launch_bounds__(256, 3)
 void qkv_sage_prep_deepgemm_128x128x64(
@@ -656,11 +656,10 @@ void qkv_sage_prep_deepgemm_128x128x64(
 
     constexpr int BM = 128, BN = 128;
     __shared__ union {
-        struct { v4u sA[2][BM][4]; v4u sB[2][BN][4]; } smem; // 32,768 B
+        struct { v4u sA[2][BM][4]; v4u sB[2][BN][4]; } smem; // EXACT 32,768 B -> 4 CTAs/WGP!
         float sEpi[32][132];                                 // 16,896 B
         float sV64[64][128];                                 // 32,768 B
     } lds;
-    __shared__ float sSA[BM];
 
     int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, half = lane >> 4, idx = lane & 15;
     int gm = (M + BM - 1) / BM, gn = (N + BN - 1) / BN;
@@ -685,6 +684,7 @@ void qkv_sage_prep_deepgemm_128x128x64(
 
     int num_kb = K >> 7;
     const float* gSB = scaleW + (size_t)tn * num_kb;
+    const float* gSA = scaleX + (size_t)min(bm + wm + half * 8, max(0, M - 24));
 
     {
         v4u rA0 = gA0[0], rA1 = gA1[0], rB0 = gB0[0], rB1 = gB1[0];
@@ -735,7 +735,6 @@ void qkv_sage_prep_deepgemm_128x128x64(
         {
             int off1 = kb * 8 + 4;
             v4u rA0 = gA0[off1], rA1 = gA1[off1], rB0 = gB0[off1], rB1 = gB1[off1];
-            if (tid < BM) sSA[tid] = scaleX[(size_t)kb * M + min(bm + tid, M - 1)];
             __builtin_amdgcn_sched_barrier(0);
             compute_buf(0, tile_acc);
             __builtin_amdgcn_sched_barrier(0);
@@ -755,16 +754,17 @@ void qkv_sage_prep_deepgemm_128x128x64(
             compute_buf(1, tile_acc);
             __builtin_amdgcn_sched_barrier(0);
             float sb = gSB[kb];
-            int sr = wm + half * 8;
+            const float* sa_row = gSA + (size_t)kb * M;
             #pragma unroll
             for (int r = 0; r < 8; r++) {
-                float s0 = sSA[sr + r] * sb;
+                float s0 = sa_row[r] * sb;
                 #pragma unroll
                 for (int j = 0; j < 4; j++) acc[0][j][r] = fmaf(tile_acc[0][j][r], s0, acc[0][j][r]);
             }
+            __builtin_amdgcn_sched_barrier(0);
             #pragma unroll
             for (int r = 0; r < 8; r++) {
-                float s1 = sSA[sr + 16 + r] * sb;
+                float s1 = sa_row[16 + r] * sb;
                 #pragma unroll
                 for (int j = 0; j < 4; j++) acc[1][j][r] = fmaf(tile_acc[1][j][r], s1, acc[1][j][r]);
             }

@@ -183,7 +183,7 @@ void sage_prep_v_perchannel_quant_kernel(const uint16_t* __restrict__ V, const f
 //   - V_PER_BLOCK=false: direct FP8 WMMA into accO[d] (0 extra FMAs, OCC=8 Bidir & Causal!)
 //   - V_PER_BLOCK=true : exact 64x1 per-block per-channel FP8 V dequant
 // ============================================================================
-template <QKQuantMode QMODE, bool CAUSAL, bool V_PER_BLOCK>
+template <QKQuantMode QMODE, bool CAUSAL, bool V_PER_BLOCK, bool OUT_BSHD_FP8 = false>
 __global__ __launch_bounds__(256, 4)
 void sage_attn_d128_kernel(
     const uint8_t* __restrict__ Q_q,    // [B, Hq,  Sq,  128] INT8 or FP8
@@ -192,8 +192,11 @@ void sage_attn_d128_kernel(
     const float*   __restrict__ scaleK, // [B, Hkv, Skv]      FP32
     const uint8_t* __restrict__ V_fp8,  // [B, Hkv, Skv, 128] OCP FP8 E4M3
     const float*   __restrict__ scaleV, // [B, Hkv, 128] (per-ch) OR [B, Hkv, ceil(Skv/64), 128] (per-blk)
-    uint16_t*      __restrict__ O,      // [B, Hq,  Sq,  128] BF16
-    int B, int Hq, int Hkv, int Sq, int Skv, float sm_scale) {
+    uint16_t*      __restrict__ O,      // [B, Hq,  Sq,  128] BF16 (when !OUT_BSHD_FP8)
+    int B, int Hq, int Hkv, int Sq, int Skv, float sm_scale,
+    uint8_t*       __restrict__ O_fp8 = nullptr,  // [B*Sq, Hq*128] DeepGEMM FP8 (when OUT_BSHD_FP8)
+    float*         __restrict__ scaleO = nullptr) // [Hq, B*Sq]     DeepGEMM scaleA (when OUT_BSHD_FP8)
+{
 
     constexpr int Br = 128, Bc = 64, D = 128;
     // 27.9KB LDS -> 4 independent CTAs/WGP = full OCC=8 (171-184 VGPRs, 0 spills!)
@@ -430,16 +433,53 @@ void sage_attn_d128_kernel(
         __syncthreads();
     }
 
-    // 6. Final normalize by 1/l_prev (and sV_sc[d] if per-channel mode!) and write BF16 O
-    #pragma unroll
-    for (int d = 0; d < 8; d++) {
-        float sv = V_PER_BLOCK ? 1.0f : sV_sc[d * 16 + idx];
+    // 6. Final normalize by 1/l_prev (and sV_sc[d] if per-channel mode!)
+    if constexpr (OUT_BSHD_FP8) {
+        // Direct BSHD 1x128 DeepGEMM FP8 output: eliminates transpose + separate quantize_act + BF16 O!
+        // Half-wave (16 lanes, idx=0..15) owns all 128 columns (8 per lane) of 8 Q rows -> 4-op shfl_xor max!
+        float sv_arr[8];
+        #pragma unroll
+        for (int d = 0; d < 8; d++) sv_arr[d] = V_PER_BLOCK ? 1.0f : sV_sc[d * 16 + idx];
+        size_t tot_M = (size_t)B * Sq;
+        size_t stride_row = (size_t)Hq * D;
         #pragma unroll
         for (int r = 0; r < 8; r++) {
             int q_row = bm + wid * 16 + half * 8 + r;
+            float inv_l = 1.0f / (l_prev[r] + 1e-12f);
+            float val[8];
+            float amax = 0.0f;
+            #pragma unroll
+            for (int d = 0; d < 8; d++) {
+                val[d] = accO[d][r] * (sv_arr[d] * inv_l);
+                amax = fmaxf(amax, fabsf(val[d]));
+            }
+            amax = fmaxf(amax, __shfl_xor(amax, 1));
+            amax = fmaxf(amax, __shfl_xor(amax, 2));
+            amax = fmaxf(amax, __shfl_xor(amax, 4));
+            amax = fmaxf(amax, __shfl_xor(amax, 8));
             if (q_row < Sq) {
-                float inv_l = sv / (l_prev[r] + 1e-12f);
-                O_head[(size_t)q_row * D + d * 16 + idx] = float_to_bf16_rn(accO[d][r] * inv_l);
+                float sc = fmaxf(amax * (1.0f / 448.0f), 1e-12f);
+                float inv_s = 1.0f / sc;
+                size_t m_row = (size_t)b_idx * Sq + q_row;
+                uint8_t* dst = O_fp8 + m_row * stride_row + (size_t)h_q * D;
+                #pragma unroll
+                for (int d = 0; d < 8; d++) {
+                    dst[d * 16 + idx] = f32_to_e4m3_rn(val[d] * inv_s);
+                }
+                if (idx == 0) scaleO[(size_t)h_q * tot_M + m_row] = sc;
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int d = 0; d < 8; d++) {
+            float sv = V_PER_BLOCK ? 1.0f : sV_sc[d * 16 + idx];
+            #pragma unroll
+            for (int r = 0; r < 8; r++) {
+                int q_row = bm + wid * 16 + half * 8 + r;
+                if (q_row < Sq) {
+                    float inv_l = sv / (l_prev[r] + 1e-12f);
+                    O_head[(size_t)q_row * D + d * 16 + idx] = float_to_bf16_rn(accO[d][r] * inv_l);
+                }
             }
         }
     }
@@ -498,8 +538,22 @@ inline void sage_attention_d128(
     if (sm_scale == 0.0f) sm_scale = 1.0f / sqrtf(128.0f);
     // 8-wave Br=128 (256 th, 27.9KB LDS -> 4 CTAs/WGP = full OCC=8 & best barrier hiding!)
     dim3 grid((Sq + 127) / 128, B * Hq);
-    detail::sage_attn_d128_kernel<QMODE, CAUSAL, V_PER_BLOCK><<<grid, 256, 0, stream>>>(
+    detail::sage_attn_d128_kernel<QMODE, CAUSAL, V_PER_BLOCK, false><<<grid, 256, 0, stream>>>(
         Q_q, sQ, K_q, sK, V_fp8, sV, O, B, Hq, Hkv, Sq, Skv, sm_scale);
+}
+
+template <QKQuantMode QMODE = QKQuantMode::INT8, bool CAUSAL = false, bool V_PER_BLOCK = true>
+inline void sage_attention_d128_bshd_fp8(
+    const uint8_t* Q_q, const float* sQ,
+    const uint8_t* K_q, const float* sK,
+    const uint8_t* V_fp8, const float* sV,
+    uint8_t* O_fp8, float* scaleO,
+    int B, int Hq, int Hkv, int Sq, int Skv,
+    float sm_scale = 0.0f, hipStream_t stream = 0) {
+    if (sm_scale == 0.0f) sm_scale = 1.0f / sqrtf(128.0f);
+    dim3 grid((Sq + 127) / 128, B * Hq);
+    detail::sage_attn_d128_kernel<QMODE, CAUSAL, V_PER_BLOCK, true><<<grid, 256, 0, stream>>>(
+        Q_q, sQ, K_q, sK, V_fp8, sV, nullptr, B, Hq, Hkv, Sq, Skv, sm_scale, O_fp8, scaleO);
 }
 
 } // namespace rdna4

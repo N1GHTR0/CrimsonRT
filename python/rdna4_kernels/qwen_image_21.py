@@ -92,6 +92,7 @@ class RDNA4QwenImage21AttnProcessor:
             and hidden_states.dim() == 3
             and hidden_states.size(0) == 1
             and hidden_states.size(1) >= 256
+            and (hidden_states.size(1) % 128 == 0)
             and attention_mask is None
             and segments is None
             and rotary_emb is not None
@@ -129,6 +130,18 @@ class RDNA4QwenImage21AttnProcessor:
                 s_k   = torch.cat([s_pk,   s_k],   dim=2)
                 v_fp8 = torch.cat([pv_fp8, v_fp8], dim=2)
                 s_v   = torch.cat([s_pv,   s_v],   dim=2)
+            # Direct BSHD FP8 path when to_out[0] is RDNA4DeepGEMMLinear (0 transpose, 0 quant_act, 0 BF16 O!)
+            to_out0 = attn.to_out[0]
+            if hasattr(to_out0, "weight_fp8") and getattr(to_out0, "had_size", 0) == 0:
+                o_fp8, s_o = _ops.sage_attention_prequant_bshd_fp8(
+                    q_q, s_q, k_q, s_k, v_fp8, s_v,
+                    False, 0.0, True, self.fp8_qk,
+                )
+                out = _ops.gemm_deepgemm_fp8(o_fp8, s_o, to_out0.weight_fp8, to_out0.weight_scale, to_out0.bias, 0)
+                out = out.view(1, hidden_states.size(1), to_out0.out_features)
+                if orig_dtype != torch.bfloat16:
+                    out = out.to(orig_dtype)
+                return attn.to_out[1](out)
             o_bhsd = _ops.sage_attention_prequant(
                 q_q, s_q, k_q, s_k, v_fp8, s_v,
                 False, 0.0, True, self.fp8_qk,
@@ -136,7 +149,7 @@ class RDNA4QwenImage21AttnProcessor:
             out = o_bhsd.transpose(1, 2).flatten(2, 3)
             if orig_dtype != torch.bfloat16:
                 out = out.to(orig_dtype)
-            out = attn.to_out[0](out)
+            out = to_out0(out)
             return attn.to_out[1](out)
 
         from diffusers.models.transformers.transformer_qwenimage21 import apply_rotary_emb_qwen
@@ -362,11 +375,88 @@ def optimize_qwen_image_21_transformer(
                     if type(mod.img_mlp).__name__ == "QwenImage21SwiGLUFeedForward":
                         mod.img_mlp = RDNA4DeepGEMMSwiGLU.from_qwen_mlp(mod.img_mlp, had_size=had_size)
                         stats["fused_swiglu"] += 1
-                        # Patch block forward via MethodType (no reference cycle!) to chain SwiGLU + AdaLN-Residual
+                        # Patch block forward via MethodType (no reference cycle!):
+                        # 100% pure HIP C++ fast-path (AdaLN+Quant -> L13 -> L12 BSHD-FP8 -> to_out -> Res+AdaLN+Quant -> 95T MLP -> GatedRes!)
                         def _block_fwd(blk, hidden_states, modulation, rotary_emb=None, attention_mask=None,
                                        target_token_mask=None, layer_cache=None, kv_cache_mode=None,
                                        cache_write_slice=None, segments=None, key_valid=None):
                             mod1, mod2 = modulation.chunk(2, dim=-1)
+                            proc = getattr(blk.attn, "processor", None)
+                            to_out0 = blk.attn.to_out[0]
+                            K = hidden_states.size(-1)
+                            can_ultra = (
+                                proc is not None
+                                and isinstance(proc, RDNA4QwenImage21AttnProcessor)
+                                and proc.use_sage and proc.use_l13
+                                and hasattr(blk.attn, "rdna4_qkv")
+                                and hasattr(to_out0, "weight_fp8") and getattr(to_out0, "had_size", 0) == 0
+                                and hidden_states.dim() == 3 and hidden_states.size(0) == 1
+                                and hidden_states.size(1) >= 512 and (hidden_states.size(1) % 128 == 0) and K in (3072, 4096)
+                                and hidden_states.dtype == torch.bfloat16
+                                and attention_mask is None and segments is None
+                                and rotary_emb is not None and rotary_emb.is_complex()
+                                and (kv_cache_mode is None or (kv_cache_mode == "cached" and layer_cache is not None))
+                            )
+                            if can_ultra and kv_cache_mode == "cached":
+                                pk, _ = layer_cache.get()
+                                if pk.size(1) % 64 != 0:
+                                    can_ultra = False
+                            if can_ultra:
+                                from diffusers.models.transformers.transformer_qwenimage21 import _select_modulation_rows
+                                s1_raw, g1_raw = mod1.chunk(2, dim=-1)
+                                s2_raw, g2_raw = mod2.chunk(2, dim=-1)
+                                s1 = _select_modulation_rows(s1_raw, target_token_mask).to(torch.bfloat16)
+                                g1 = _select_modulation_rows(g1_raw, target_token_mask).to(torch.bfloat16)
+                                s2 = _select_modulation_rows(s2_raw, target_token_mask).to(torch.bfloat16)
+                                g2 = _select_modulation_rows(g2_raw, target_token_mask).to(torch.bfloat16)
+                                # 1. Register-cached LayerNorm + AdaLN(1+s1) + 1x128 FP8 Quant
+                                _, x1_fp8, x1_sc = _ops.adaln_quant_deepgemm_fp8(hidden_states, s1, None, None, 1e-6)
+                                # 2. L13 7-in-1 DeepGEMM QKV + QK-RMSNorm + RoPE + H128 + INT8/FP8 + BHSD
+                                cos_t, sin_t = proc._get_cos_sin(rotary_emb)
+                                qkv = blk.attn.rdna4_qkv
+                                q_q, s_q, k_q, s_k, v_fp8, s_v = _ops.qkv_sage_prep_deepgemm_fp8(
+                                    x1_fp8, x1_sc, qkv.w_fp8, qkv.w_sc,
+                                    getattr(blk.attn, "rdna4_q_norm_w", None),
+                                    getattr(blk.attn, "rdna4_k_norm_w", None),
+                                    cos_t, sin_t, qkv.q_dim, qkv.k_dim,
+                                    getattr(blk.attn.norm_q, "eps", 1e-6),
+                                    proc.had_128, proc.fp8_qk,
+                                )
+                                if kv_cache_mode == "cached":
+                                    pk, pv = layer_cache.get()
+                                    ckey = (pk.data_ptr(), pv.data_ptr(), pk.shape, proc.had_128, proc.fp8_qk)
+                                    if getattr(layer_cache, "_rdna4_preq_key", None) != ckey:
+                                        pk_b = pk.transpose(1, 2).to(torch.bfloat16).contiguous()
+                                        pv_b = pv.transpose(1, 2).to(torch.bfloat16).contiguous()
+                                        layer_cache._rdna4_preq = _ops.sage_prep_kv_prequant(pk_b, pv_b, proc.had_128, proc.fp8_qk)
+                                        layer_cache._rdna4_preq_key = ckey
+                                    pk_q, s_pk, pv_fp8, s_pv = layer_cache._rdna4_preq
+                                    k_q   = torch.cat([pk_q,   k_q],   dim=2)
+                                    s_k   = torch.cat([s_pk,   s_k],   dim=2)
+                                    v_fp8 = torch.cat([pv_fp8, v_fp8], dim=2)
+                                    s_v   = torch.cat([s_pv,   s_v],   dim=2)
+                                # 3. L12 Direct BSHD 1x128 FP8 SageAttention-2++ -> Direct to_out DeepGEMM FP8!
+                                o_fp8, s_o = _ops.sage_attention_prequant_bshd_fp8(
+                                    q_q, s_q, k_q, s_k, v_fp8, s_v,
+                                    False, 0.0, True, proc.fp8_qk,
+                                )
+                                attn_out = _ops.gemm_deepgemm_fp8(
+                                    o_fp8, s_o, to_out0.weight_fp8, to_out0.weight_scale, to_out0.bias, 0
+                                ).view_as(hidden_states)
+                                # 4. Fused Gated Residual 1 + LayerNorm + AdaLN(1+s2) + 1x128 FP8 Quant!
+                                hidden_states, x2_fp8, x2_sc = _ops.adaln_quant_deepgemm_fp8(
+                                    hidden_states, s2, attn_out, g1, 1e-6
+                                )
+                                # 5. 95T Gate+Up DeepGEMM -> SwiGLU+H128+FP8 -> 93T DownProj DeepGEMM!
+                                mlp = blk.img_mlp
+                                gu = _ops.gemm_deepgemm_fp8(x2_fp8, x2_sc, mlp.wgu_fp8, mlp.wgu_sc, None, 0)
+                                h_fp8, h_sc = _ops.swiglu_quant_deepgemm_fp8(gu, mlp.had_size, 1)
+                                mlp_out = _ops.gemm_deepgemm_fp8(
+                                    h_fp8, h_sc, mlp.wo_fp8, mlp.wo_sc, None, 0
+                                ).view_as(hidden_states)
+                                # 6. Vectorized Gated Residual 2!
+                                return _ops.gated_residual_add_bf16(hidden_states, mlp_out, g2)
+
                             img_mod1, img_gate1 = blk._modulate(blk.img_norm1(hidden_states), mod1, target_token_mask)
                             attn_out = blk.attn(
                                 hidden_states=img_mod1, attention_mask=attention_mask, rotary_emb=rotary_emb,

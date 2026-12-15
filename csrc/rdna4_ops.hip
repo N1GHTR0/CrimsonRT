@@ -121,6 +121,51 @@ std::tuple<torch::Tensor, torch::Tensor> swiglu_quant_deepgemm_fp8(
     return std::make_tuple(H_fp8, scaleH);
 }
 
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> adaln_quant_deepgemm_fp8_op(
+    torch::Tensor H, torch::Tensor mod_sc,
+    std::optional<torch::Tensor> delta_opt,
+    std::optional<torch::Tensor> gate_opt,
+    double eps) {
+    auto Hc = H.contiguous();
+    auto sc = mod_sc.contiguous();
+    int K = (int)Hc.size(-1);
+    int M = (int)(Hc.numel() / K);
+    TORCH_CHECK(K == 4096 || K == 3072, "adaln_quant_deepgemm_fp8 supports K=4096 or 3072");
+    bool has_res = (delta_opt.has_value() && delta_opt->defined() && gate_opt.has_value() && gate_opt->defined());
+    bool per_tok = (sc.numel() == (int64_t)M * K);
+    auto opts_u8  = torch::TensorOptions().dtype(torch::kUInt8).device(H.device());
+    auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(H.device());
+    auto X_fp8  = torch::empty({M, K}, opts_u8);
+    auto scaleX = torch::empty({K / 128, M}, opts_f32);
+    auto H_out  = has_res ? torch::empty_like(Hc) : Hc;
+    torch::Tensor dc, gc;
+    const uint16_t* dp = nullptr;
+    const uint16_t* gp = nullptr;
+    if (has_res) {
+        dc = delta_opt->contiguous();
+        gc = gate_opt->contiguous();
+        if (per_tok && gc.numel() != (int64_t)M * K) gc = gc.expand_as(Hc).contiguous();
+        dp = bf16_ptr(dc);
+        gp = bf16_ptr(gc);
+    }
+    rdna4::adaln_quant_1x128_fp8(
+        bf16_ptr(Hc), has_res ? bf16_mut_ptr(H_out) : nullptr, dp, gp, bf16_ptr(sc),
+        u8_mut_ptr(X_fp8), f32_mut_ptr(scaleX), M, K, (float)eps, has_res, per_tok, cur_stream());
+    return std::make_tuple(H_out, X_fp8, scaleX);
+}
+
+torch::Tensor gated_residual_add_bf16_op(
+    torch::Tensor H, torch::Tensor delta, torch::Tensor gate) {
+    auto Hc = H.contiguous(), dc = delta.contiguous(), gc = gate.contiguous();
+    int K = (int)Hc.size(-1);
+    int M = (int)(Hc.numel() / K);
+    bool per_tok = (gc.numel() == (int64_t)M * K);
+    auto H_out = torch::empty_like(Hc);
+    rdna4::gated_residual_add_bf16(bf16_ptr(Hc), bf16_ptr(dc), bf16_ptr(gc), bf16_mut_ptr(H_out),
+                                   M, K, per_tok, cur_stream());
+    return H_out;
+}
+
 // ============================================================================
 // 2. GEMM & Fused Linear Ops (Auto-Dispatches L15 Decode GEMV for M <= 8!)
 // ============================================================================
@@ -405,6 +450,41 @@ torch::Tensor sage_attention_prequant_op(
     return O;
 }
 
+// L12 Direct Pre-Quantized SageAttention-2++ -> DIRECT BSHD 1x128 DeepGEMM FP8 Output!
+// Eliminates O transpose.flatten + quantize_act + 32MB BF16 O round-trip before to_out!
+std::tuple<torch::Tensor, torch::Tensor> sage_attention_prequant_bshd_fp8_op(
+    torch::Tensor Q_q, torch::Tensor sQ,
+    torch::Tensor K_q, torch::Tensor sK,
+    torch::Tensor V_fp8, torch::Tensor sV,
+    bool causal, double sm_scale, bool v_per_block, bool fp8_qk) {
+    int B = (int)Q_q.size(0), Hq = (int)Q_q.size(1), Sq = (int)Q_q.size(2);
+    int Hkv = (int)K_q.size(1), Skv = (int)K_q.size(2);
+    auto opts_u8  = torch::TensorOptions().dtype(torch::kUInt8).device(Q_q.device());
+    auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(Q_q.device());
+    auto O_fp8 = torch::empty({B * Sq, Hq * 128}, opts_u8);
+    auto sO    = torch::empty({Hq, B * Sq},       opts_f32);
+    float sc = (sm_scale == 0.0) ? (1.0f / std::sqrt(128.0f)) : (float)sm_scale;
+    hipStream_t st = cur_stream();
+    if (!fp8_qk) {
+        if (causal) {
+            if (v_per_block) rdna4::sage_attention_d128_bshd_fp8<rdna4::QKQuantMode::INT8, true,  true> (u8_ptr(Q_q), f32_ptr(sQ), u8_ptr(K_q), f32_ptr(sK), u8_ptr(V_fp8), f32_ptr(sV), u8_mut_ptr(O_fp8), f32_mut_ptr(sO), B, Hq, Hkv, Sq, Skv, sc, st);
+            else             rdna4::sage_attention_d128_bshd_fp8<rdna4::QKQuantMode::INT8, true,  false>(u8_ptr(Q_q), f32_ptr(sQ), u8_ptr(K_q), f32_ptr(sK), u8_ptr(V_fp8), f32_ptr(sV), u8_mut_ptr(O_fp8), f32_mut_ptr(sO), B, Hq, Hkv, Sq, Skv, sc, st);
+        } else {
+            if (v_per_block) rdna4::sage_attention_d128_bshd_fp8<rdna4::QKQuantMode::INT8, false, true> (u8_ptr(Q_q), f32_ptr(sQ), u8_ptr(K_q), f32_ptr(sK), u8_ptr(V_fp8), f32_ptr(sV), u8_mut_ptr(O_fp8), f32_mut_ptr(sO), B, Hq, Hkv, Sq, Skv, sc, st);
+            else             rdna4::sage_attention_d128_bshd_fp8<rdna4::QKQuantMode::INT8, false, false>(u8_ptr(Q_q), f32_ptr(sQ), u8_ptr(K_q), f32_ptr(sK), u8_ptr(V_fp8), f32_ptr(sV), u8_mut_ptr(O_fp8), f32_mut_ptr(sO), B, Hq, Hkv, Sq, Skv, sc, st);
+        }
+    } else {
+        if (causal) {
+            if (v_per_block) rdna4::sage_attention_d128_bshd_fp8<rdna4::QKQuantMode::FP8, true,  true> (u8_ptr(Q_q), f32_ptr(sQ), u8_ptr(K_q), f32_ptr(sK), u8_ptr(V_fp8), f32_ptr(sV), u8_mut_ptr(O_fp8), f32_mut_ptr(sO), B, Hq, Hkv, Sq, Skv, sc, st);
+            else             rdna4::sage_attention_d128_bshd_fp8<rdna4::QKQuantMode::FP8, true,  false>(u8_ptr(Q_q), f32_ptr(sQ), u8_ptr(K_q), f32_ptr(sK), u8_ptr(V_fp8), f32_ptr(sV), u8_mut_ptr(O_fp8), f32_mut_ptr(sO), B, Hq, Hkv, Sq, Skv, sc, st);
+        } else {
+            if (v_per_block) rdna4::sage_attention_d128_bshd_fp8<rdna4::QKQuantMode::FP8, false, true> (u8_ptr(Q_q), f32_ptr(sQ), u8_ptr(K_q), f32_ptr(sK), u8_ptr(V_fp8), f32_ptr(sV), u8_mut_ptr(O_fp8), f32_mut_ptr(sO), B, Hq, Hkv, Sq, Skv, sc, st);
+            else             rdna4::sage_attention_d128_bshd_fp8<rdna4::QKQuantMode::FP8, false, false>(u8_ptr(Q_q), f32_ptr(sQ), u8_ptr(K_q), f32_ptr(sK), u8_ptr(V_fp8), f32_ptr(sV), u8_mut_ptr(O_fp8), f32_mut_ptr(sO), B, Hq, Hkv, Sq, Skv, sc, st);
+        }
+    }
+    return std::make_tuple(O_fp8, sO);
+}
+
 // Pre-quantize cached prefix K, V ([B, Hkv, T_pre, 128] BF16) ONCE for L13+L12 cached denoising steps!
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 sage_prep_kv_prequant_op(torch::Tensor K, torch::Tensor V, bool had_128, bool fp8_qk) {
@@ -518,6 +598,11 @@ PYBIND11_MODULE(_rdna4_ops, m) {
           py::arg("X"), py::arg("had_size") = 128);
     m.def("swiglu_quant_deepgemm_fp8", &swiglu_quant_deepgemm_fp8,
           py::arg("GU"), py::arg("had_size") = 128, py::arg("act_id") = 1);
+    m.def("adaln_quant_deepgemm_fp8", &adaln_quant_deepgemm_fp8_op,
+          py::arg("H"), py::arg("mod_sc"), py::arg("delta") = py::none(),
+          py::arg("gate") = py::none(), py::arg("eps") = 1e-6);
+    m.def("gated_residual_add_bf16", &gated_residual_add_bf16_op,
+          py::arg("H"), py::arg("delta"), py::arg("gate"));
 
     m.def("gemm_bf16", &gemm_bf16_op, py::arg("A"), py::arg("B"));
     m.def("gemm_deepgemm_fp8", &gemm_deepgemm_fp8_op,
@@ -549,6 +634,11 @@ PYBIND11_MODULE(_rdna4_ops, m) {
           py::arg("q_cols"), py::arg("k_cols"), py::arg("eps") = 1e-6,
           py::arg("had_128") = true, py::arg("fp8_qk") = false);
     m.def("sage_attention_prequant", &sage_attention_prequant_op,
+          py::arg("Q_q"), py::arg("sQ"), py::arg("K_q"), py::arg("sK"),
+          py::arg("V_fp8"), py::arg("sV"),
+          py::arg("causal") = false, py::arg("sm_scale") = 0.0,
+          py::arg("v_per_block") = true, py::arg("fp8_qk") = false);
+    m.def("sage_attention_prequant_bshd_fp8", &sage_attention_prequant_bshd_fp8_op,
           py::arg("Q_q"), py::arg("sQ"), py::arg("K_q"), py::arg("sK"),
           py::arg("V_fp8"), py::arg("sV"),
           py::arg("causal") = false, py::arg("sm_scale") = 0.0,

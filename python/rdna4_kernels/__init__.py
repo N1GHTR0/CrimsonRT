@@ -21,6 +21,8 @@ quantize_weight_deepgemm_fp8 = _ops.quantize_weight_deepgemm_fp8
 quantize_nvfp4               = _ops.quantize_nvfp4
 fwht_inplace                 = _ops.fwht_inplace
 swiglu_quant_deepgemm_fp8    = _ops.swiglu_quant_deepgemm_fp8
+adaln_quant_deepgemm_fp8     = _ops.adaln_quant_deepgemm_fp8
+gated_residual_add_bf16      = _ops.gated_residual_add_bf16
 gemm_bf16                    = _ops.gemm_bf16
 gemm_deepgemm_fp8            = _ops.gemm_deepgemm_fp8
 gemm_adaln_residual_deepgemm_fp8 = _ops.gemm_adaln_residual_deepgemm_fp8
@@ -29,6 +31,7 @@ flash_attention_bf16         = _ops.flash_attention_bf16
 sage_attention_bf16          = _ops.sage_attention_bf16
 qkv_sage_prep_deepgemm_fp8   = _ops.qkv_sage_prep_deepgemm_fp8
 sage_attention_prequant      = _ops.sage_attention_prequant
+sage_attention_prequant_bshd_fp8 = _ops.sage_attention_prequant_bshd_fp8
 vae_groupnorm_silu           = _ops.vae_groupnorm_silu
 vae_rmsnorm_silu             = _ops.vae_rmsnorm_silu
 

@@ -226,6 +226,153 @@ void swiglu_quant_1x128_fp8_kernel(const uint16_t* __restrict__ GU,
     if (lane == 0) scaleH[(size_t)nb * M + m] = scale;
 }
 
+// ============================================================================
+// Fused Zero-Spill AdaLN LayerNorm (no affine) + Optional Gated Residual Update
+// + Direct 1x128 DeepGEMM FP8 Quantization (register-cached single-pass DRAM read!)
+//   - HAS_RES=false: X_fp8, scaleX = quant_fp8(LayerNorm(H) * (1 + scale))
+//   - HAS_RES=true:  H += tanh(gate) * delta;  X_fp8, scaleX = quant_fp8(LayerNorm(H) * (1 + scale))
+//   Supports K up to 4096 in registers (16 floats/thread = 0 spill, 64B LDS, OCC=16!)
+// ============================================================================
+template <bool HAS_RES, bool PER_TOKEN_MOD, int CHUNKS_PER_WAVE>
+__global__ __launch_bounds__(256, 4)
+void adaln_quant_1x128_fp8_reg_kernel(
+    const uint16_t* __restrict__ H,       // [M, K] BF16
+    uint16_t*       __restrict__ H_out,   // [M, K] BF16 (written if HAS_RES)
+    const uint16_t* __restrict__ delta,   // [M, K] BF16 (when HAS_RES)
+    const uint16_t* __restrict__ gate,    // [K] or [M, K] BF16 (when HAS_RES)
+    const uint16_t* __restrict__ mod_sc,  // [K] or [M, K] BF16
+    uint8_t*        __restrict__ X_fp8,   // [M, K] FP8
+    float*          __restrict__ scaleX,  // [K/128, M] FP32
+    int M, int K, float eps) {
+    __shared__ float sRed[8];
+    int m    = blockIdx.x;
+    if (m >= M) return;
+    int wid  = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+
+    float reg[CHUNKS_PER_WAVE][4];
+    float lsum = 0.0f;
+    size_t row_off = (size_t)m * K;
+
+    #pragma unroll
+    for (int c = 0; c < CHUNKS_PER_WAVE; c++) {
+        int kb  = wid + c * 8;
+        int col = kb * 128 + lane * 4;
+        uint64_t h4 = *reinterpret_cast<const uint64_t*>(H + row_off + col);
+        uint16_t hv[4]; __builtin_memcpy(hv, &h4, 8);
+        if constexpr (HAS_RES) {
+            uint64_t d4 = *reinterpret_cast<const uint64_t*>(delta + row_off + col);
+            uint64_t g4 = *reinterpret_cast<const uint64_t*>(gate + (PER_TOKEN_MOD ? row_off : (size_t)0) + col);
+            uint16_t dv[4], gv[4];
+            __builtin_memcpy(dv, &d4, 8);
+            __builtin_memcpy(gv, &g4, 8);
+            uint16_t out_h[4];
+            #pragma unroll
+            for (int i = 0; i < 4; i++) {
+                float v = fmaf(tanhf(bf16_to_float(gv[i])), bf16_to_float(dv[i]), bf16_to_float(hv[i]));
+                reg[c][i] = v;
+                lsum += v;
+                out_h[i] = float_to_bf16_rn(v);
+            }
+            uint64_t packed_h; __builtin_memcpy(&packed_h, out_h, 8);
+            *reinterpret_cast<uint64_t*>(H_out + row_off + col) = packed_h;
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 4; i++) {
+                float v = bf16_to_float(hv[i]);
+                reg[c][i] = v;
+                lsum += v;
+            }
+        }
+    }
+
+    // 1. Exact mean reduction across K
+    float wsum = wave32_sum(lsum);
+    if (lane == 0) sRed[wid] = wsum;
+    __syncthreads();
+    if (wid == 0) {
+        float t = (lane < 8) ? sRed[lane] : 0.0f;
+        t = wave32_sum(t);
+        if (lane == 0) sRed[0] = t / (float)K;
+    }
+    __syncthreads();
+    float mean = sRed[0];
+
+    // 2. Exact centered variance in registers (0 extra DRAM reads!)
+    float lvar = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < CHUNKS_PER_WAVE; c++) {
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            float diff = reg[c][i] - mean;
+            reg[c][i] = diff;
+            lvar = fmaf(diff, diff, lvar);
+        }
+    }
+    float wvar = wave32_sum(lvar);
+    if (lane == 0) sRed[wid] = wvar;
+    __syncthreads();
+    if (wid == 0) {
+        float t = (lane < 8) ? sRed[lane] : 0.0f;
+        t = wave32_sum(t);
+        if (lane == 0) sRed[0] = rsqrtf(t / (float)K + eps);
+    }
+    __syncthreads();
+    float inv_std = sRed[0];
+
+    // 3. Modulate by (1 + scale) + 1x128 dynamic FP8 quant directly from registers!
+    #pragma unroll
+    for (int c = 0; c < CHUNKS_PER_WAVE; c++) {
+        int kb  = wid + c * 8;
+        int col = kb * 128 + lane * 4;
+        uint64_t s4 = *reinterpret_cast<const uint64_t*>(mod_sc + (PER_TOKEN_MOD ? row_off : (size_t)0) + col);
+        uint16_t sv[4]; __builtin_memcpy(sv, &s4, 8);
+        float y[4];
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            y[i] = reg[c][i] * inv_std * (1.0f + bf16_to_float(sv[i]));
+        }
+        float lamax = fmaxf(fmaxf(fabsf(y[0]), fabsf(y[1])), fmaxf(fabsf(y[2]), fabsf(y[3])));
+        float amax  = wave32_max(lamax);
+        float sc    = fmaxf(amax * (1.0f / 448.0f), 1e-12f);
+        float inv_s = 1.0f / sc;
+        uint16_t p01 = f32x2_to_e4m3x2_rn(y[0] * inv_s, y[1] * inv_s);
+        uint16_t p23 = f32x2_to_e4m3x2_rn(y[2] * inv_s, y[3] * inv_s);
+        *reinterpret_cast<uint32_t*>(X_fp8 + row_off + col) = (uint32_t)p01 | ((uint32_t)p23 << 16);
+        if (lane == 0) scaleX[(size_t)kb * M + m] = sc;
+    }
+}
+
+// Fast vectorized gated residual: H_out[m, k] = H[m, k] + tanh(gate) * delta[m, k]
+template <bool PER_TOKEN>
+__global__ __launch_bounds__(256, 4)
+void gated_residual_add_bf16_kernel(
+    const uint16_t* __restrict__ H,
+    const uint16_t* __restrict__ delta,
+    const uint16_t* __restrict__ gate,
+    uint16_t*       __restrict__ H_out,
+    int M, int K) {
+    size_t idx4 = (size_t)blockIdx.x * 256 + threadIdx.x;
+    size_t tot4 = ((size_t)M * K) >> 2;
+    if (idx4 >= tot4) return;
+    size_t off = idx4 << 2;
+    size_t g_off = PER_TOKEN ? off : (off % (size_t)K);
+    uint64_t h4 = *reinterpret_cast<const uint64_t*>(H + off);
+    uint64_t d4 = *reinterpret_cast<const uint64_t*>(delta + off);
+    uint64_t g4 = *reinterpret_cast<const uint64_t*>(gate + g_off);
+    uint16_t hv[4], dv[4], gv[4], ov[4];
+    __builtin_memcpy(hv, &h4, 8);
+    __builtin_memcpy(dv, &d4, 8);
+    __builtin_memcpy(gv, &g4, 8);
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        float v = fmaf(tanhf(bf16_to_float(gv[i])), bf16_to_float(dv[i]), bf16_to_float(hv[i]));
+        ov[i] = float_to_bf16_rn(v);
+    }
+    uint64_t out4; __builtin_memcpy(&out4, ov, 8);
+    *reinterpret_cast<uint64_t*>(H_out + off) = out4;
+}
+
 } // namespace detail
 
 inline void quantize_act_1x128_fp8(const uint16_t* X, uint8_t* X_fp8, float* scaleX,
@@ -276,6 +423,39 @@ inline void swiglu_quant_1x128_fp8(const uint16_t* GU, uint8_t* H_fp8, float* sc
         if (had_size == 128) detail::swiglu_quant_1x128_fp8_kernel<1, 128><<<grid, 256, 0, stream>>>(GU, H_fp8, scaleH, M, N);
         else                 detail::swiglu_quant_1x128_fp8_kernel<1, 0>  <<<grid, 256, 0, stream>>>(GU, H_fp8, scaleH, M, N);
     }
+}
+
+inline void adaln_quant_1x128_fp8(
+    const uint16_t* H, uint16_t* H_out, const uint16_t* delta, const uint16_t* gate, const uint16_t* mod_sc,
+    uint8_t* X_fp8, float* scaleX,
+    int M, int K, float eps, bool has_res, bool per_token_mod, hipStream_t stream = 0) {
+    // Supports K = 3072 (3 chunks/wave) and K = 4096 (4 chunks/wave)
+    if (K == 4096) {
+        if (has_res) {
+            if (per_token_mod) detail::adaln_quant_1x128_fp8_reg_kernel<true,  true,  4><<<M, 256, 0, stream>>>(H, H_out, delta, gate, mod_sc, X_fp8, scaleX, M, K, eps);
+            else               detail::adaln_quant_1x128_fp8_reg_kernel<true,  false, 4><<<M, 256, 0, stream>>>(H, H_out, delta, gate, mod_sc, X_fp8, scaleX, M, K, eps);
+        } else {
+            if (per_token_mod) detail::adaln_quant_1x128_fp8_reg_kernel<false, true,  4><<<M, 256, 0, stream>>>(H, nullptr, delta, gate, mod_sc, X_fp8, scaleX, M, K, eps);
+            else               detail::adaln_quant_1x128_fp8_reg_kernel<false, false, 4><<<M, 256, 0, stream>>>(H, nullptr, delta, gate, mod_sc, X_fp8, scaleX, M, K, eps);
+        }
+    } else if (K == 3072) {
+        if (has_res) {
+            if (per_token_mod) detail::adaln_quant_1x128_fp8_reg_kernel<true,  true,  3><<<M, 256, 0, stream>>>(H, H_out, delta, gate, mod_sc, X_fp8, scaleX, M, K, eps);
+            else               detail::adaln_quant_1x128_fp8_reg_kernel<true,  false, 3><<<M, 256, 0, stream>>>(H, H_out, delta, gate, mod_sc, X_fp8, scaleX, M, K, eps);
+        } else {
+            if (per_token_mod) detail::adaln_quant_1x128_fp8_reg_kernel<false, true,  3><<<M, 256, 0, stream>>>(H, nullptr, delta, gate, mod_sc, X_fp8, scaleX, M, K, eps);
+            else               detail::adaln_quant_1x128_fp8_reg_kernel<false, false, 3><<<M, 256, 0, stream>>>(H, nullptr, delta, gate, mod_sc, X_fp8, scaleX, M, K, eps);
+        }
+    }
+}
+
+inline void gated_residual_add_bf16(
+    const uint16_t* H, const uint16_t* delta, const uint16_t* gate, uint16_t* H_out,
+    int M, int K, bool per_token, hipStream_t stream = 0) {
+    size_t tot4 = ((size_t)M * K) >> 2;
+    int blocks = (int)((tot4 + 255) / 256);
+    if (per_token) detail::gated_residual_add_bf16_kernel<true> <<<blocks, 256, 0, stream>>>(H, delta, gate, H_out, M, K);
+    else           detail::gated_residual_add_bf16_kernel<false><<<blocks, 256, 0, stream>>>(H, delta, gate, H_out, M, K);
 }
 
 } // namespace rdna4
