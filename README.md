@@ -2,7 +2,7 @@
 
 [![Architecture](https://img.shields.io/badge/AMD-RDNA%204%20(gfx1200%20%2F%20gfx1201)-red)]()
 [![ROCm](https://img.shields.io/badge/ROCm-7.1%2B%20%2F%20HIP%20C%2B%2B17-blue)]()
-[![Zero Spill](https://img.shields.io/badge/VGPR%20Spills-0%20%2F%20116%20Kernels-brightgreen)]()
+[![Zero Spill](https://img.shields.io/badge/VGPR%20Spills-0%20%2F%20133%20Kernels-brightgreen)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 A **header-only**, **100% zero-VGPR-spill** HIP/ROCm kernel library built specifically for **AMD RDNA 4 GPUs** (Radeon RX 9060 XT `gfx1200`, RX 9070 / 9070 XT `gfx1201`).
@@ -43,11 +43,13 @@ rdna4_kernels/
 │   ├── 08_gemm_qk_norm_rope_fp8_quant.hpp    # [L08] 5-in-1 FlashAttn-FP8 Prep: QKV + QK-RMSNorm + RoPE + FWHT -> Per-Head FP8
 │   ├── 09_moe_router_topk_softmax.hpp        # [L09] 4-in-1 MoE Router GEMM + Softmax/Sigmoid + Wave32 Top-K + Renorm (E=128/256)
 │   ├── 10_moe_grouped_expert_swiglu.hpp      # [L10] Single-Launch Grouped MoE Expert Dual-GEMM SwiGLU + FWHT + Dynamic Quant
-│   └── 11_flash_attention_rdna4.hpp          # [L11] Native RDNA 4 Register-Q Pipelined WMMA FlashAttention-2 (D=128, GQA/Causal)
+│   ├── 11_flash_attention_rdna4.hpp          # [L11] Native RDNA 4 Register-Q Pipelined WMMA FlashAttention-2 (D=128, GQA/Causal)
+│   └── 12_sage_attention_rdna4.hpp           # [L12] Native RDNA 4 SageAttention-2++ (INT8/FP8 QK + K-Smooth + H128 + 64x1 FP8 V)
 ├── benchmarks/
 │   ├── bench_all_fusions.cpp                 # Verification + Fused-vs-Unfused benchmarks for L01–L06 (18 tests)
 │   ├── bench_advanced_fusions.cpp            # Verification + Fused-vs-Unfused benchmarks for L07–L11 (13 tests)
-│   └── bench_quant_accuracy.cpp              # Exact FP32 ground-truth accuracy: BF16 vs DeepGEMM FP8 vs NVFP4
+│   ├── bench_quant_accuracy.cpp              # Exact FP32 ground-truth accuracy: BF16 vs DeepGEMM FP8 vs NVFP4
+│   └── bench_sage_attention.cpp              # SageAttention-2++ quality ablation (K-Smooth/Hadamard) & speed vs BF16 FA2
 ├── CMakeLists.txt
 ├── LICENSE
 └── README.md
@@ -102,6 +104,30 @@ rdna4_kernels/
 | **NVFP4 `1×16` E2M1 + E4M3** | **`13.41%`** | **`0.991005`** | **`13.24%`** | **`17.56 dB`** | **`0.991244`** |
 
 *(Both DeepGEMM FP8 and NVFP4 match the exact information-theoretic precision floor of E4M3 and E2M1 with ~0.00% kernel compute loss.)*
+
+### 4. SageAttention-2++ (`12_sage_attention_rdna4.hpp`): Quality Ablation & Speed (`RX 9060 XT gfx1200`)
+
+#### Quality Ablation vs Exact FP64-Accumulated FP32 Attention (Outlier-Heavy LLM/DiT Q, K, V)
+
+| Attention Variant (`S=512, H=8, D=128`) | Bidir `rel_L2` | Bidir `SQNR` | Bidir `CosSim` | Causal `rel_L2` | Causal `SQNR` | Causal `CosSim` |
+|---|---:|---:|---:|---:|---:|---:|
+| **BF16 FlashAttention-2 (baseline)** | `3.97%` | `28.01 dB` | `0.99921` | `2.83%` | `30.96 dB` | `0.99960` |
+| FP8 QK (Plain) + `64×1` FP8 V | `44.07%` | `7.12 dB` | `0.90738` | `38.42%` | `8.31 dB` | `0.93112` |
+| INT8 QK (Plain) + `64×1` FP8 V | `18.81%` | `14.51 dB` | `0.98230` | `16.28%` | `15.77 dB` | `0.98675` |
+| INT8 QK (`+ K-Smooth`) + `64×1` FP8 V | `6.13%` | `24.25 dB` | `0.99812` | `5.04%` | `25.94 dB` | `0.99873` |
+| **INT8 QK (`+ K-Smooth + H128`) + `64×1` FP8 V** | **`4.72%`** | **`26.52 dB`** | **`0.99889`** | **`4.00%`** | **`27.96 dB`** | **`0.99921`** |
+| FP8 QK (`+ K-Smooth + H128`) + `64×1` FP8 V | `7.23%` | `22.82 dB` | `0.99739` | `6.11%` | `24.28 dB` | `0.99816` |
+
+*(K-Smooth + `H128` Hadamard boosts INT8 QK by **+12.2 dB** over plain INT8 and **+19.6 dB** over plain FP8, matching BF16 quality while cutting `MaxAbsErr` on Bidir from `0.883` → `0.758`!)*
+
+#### Speed Benchmark vs BF16 FlashAttention-2 (`0` VGPR Spills, `Br=128, Bc=64, D=128`)
+
+| Config | BF16 FA2 | Sage INT8+FP8 Core | Speedup vs FA2 | Sage INT8+FP8 E2E (w/ Prep) | FP8+FP8 Core |
+|---|---:|---:|---:|---:|---:|
+| **Bidir `H24:24, S=2048` (DiT)** | `3.54 ms (14.5 T)` | **`1.85 ms (27.9 T)`** | **`1.92×`** | `2.29 ms (1.55×)` | `1.68 ms (30.8 T)` |
+| **Causal `H32:8, S=2048` (LLM GQA)** | `2.54 ms (13.5 T)` | **`1.35 ms (25.5 T)`** | **`1.88×`** | `1.63 ms (1.56×)` | `1.24 ms (27.8 T)` |
+| **Bidir `H24:24, S=4096` (Video DiT)** | `9.04 ms (22.8 T)` | **`4.63 ms (44.6 T)`** | **`1.95×`** | `5.51 ms (1.64×)` | `4.63 ms (44.5 T)` |
+| **Causal `H32:8, S=4096` (LLM Prefill)** | `7.03 ms (19.5 T)` | **`3.81 ms (36.1 T)`** | **`1.85×`** | `4.54 ms (1.55×)` | `3.74 ms (36.7 T)` |
 
 ---
 

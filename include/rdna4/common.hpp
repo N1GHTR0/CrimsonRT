@@ -20,6 +20,7 @@ namespace rdna4 {
 
 typedef short    v8s __attribute__((ext_vector_type(8)));
 typedef int      v2i __attribute__((ext_vector_type(2)));
+typedef int      v8i __attribute__((ext_vector_type(8)));
 typedef _Float16 v2h __attribute__((ext_vector_type(2)));
 typedef _Float16 v8h __attribute__((ext_vector_type(8)));
 typedef float    v8f __attribute__((ext_vector_type(8)));
