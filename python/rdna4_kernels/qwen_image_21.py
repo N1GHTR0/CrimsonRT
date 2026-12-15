@@ -116,26 +116,16 @@ class RDNA4QwenImage21AttnProcessor:
             and rotary_emb.is_complex()
             and (kv_cache_mode is None or (kv_cache_mode == "cached" and layer_cache is not None))
         )
-        if can_l13 and kv_cache_mode == "cached":
-            pk, pv = layer_cache.get()
-            if pk.size(1) % 64 != 0:
-                can_l13 = False
         if can_l13:
             orig_dtype = hidden_states.dtype
             xb = hidden_states if orig_dtype == torch.bfloat16 else hidden_states.to(torch.bfloat16)
             x8, xs = _ops.quantize_act_deepgemm_fp8(xb, 0)
             cos_t, sin_t = self._get_cos_sin(rotary_emb)
             qkv = attn.rdna4_qkv
-            q_q, s_q, k_q, s_k, v_fp8, s_v = _ops.qkv_sage_prep_deepgemm_fp8(
-                x8, xs, qkv.w_fp8, qkv.w_sc,
-                getattr(attn, "rdna4_q_norm_w", None),
-                getattr(attn, "rdna4_k_norm_w", None),
-                cos_t, sin_t, qkv.q_dim, qkv.k_dim,
-                getattr(attn.norm_q, "eps", 1e-6),
-                self.had_128, self.fp8_qk,
-            )
+            m_tok = hidden_states.size(1)
             if kv_cache_mode == "cached":
                 pk, pv = layer_cache.get()
+                t_pre = pk.size(1)
                 ckey = (pk.data_ptr(), pv.data_ptr(), pk.shape, self.had_128, self.fp8_qk)
                 if getattr(layer_cache, "_rdna4_preq_key", None) != ckey:
                     pk_b = pk.transpose(1, 2).to(torch.bfloat16).contiguous()
@@ -143,10 +133,32 @@ class RDNA4QwenImage21AttnProcessor:
                     layer_cache._rdna4_preq = _ops.sage_prep_kv_prequant(pk_b, pv_b, self.had_128, self.fp8_qk)
                     layer_cache._rdna4_preq_key = ckey
                 pk_q, s_pk, pv_fp8, s_pv = layer_cache._rdna4_preq
-                k_q   = torch.cat([pk_q,   k_q],   dim=2)
-                s_k   = torch.cat([s_pk,   s_k],   dim=2)
-                v_fp8 = torch.cat([pv_fp8, v_fp8], dim=2)
-                s_v   = torch.cat([s_pv,   s_v],   dim=2)
+                hkv = qkv.k_dim // 128
+                m_blks = m_tok // 64
+                p_blks = (t_pre + 63) // 64
+                k_buf, sk_buf, v_buf, sv_buf = self._get_kv_bufs(hidden_states.device, hkv, m_tok + t_pre, m_blks + p_blks)
+                k_buf[:, :, m_tok:, :].copy_(pk_q)
+                sk_buf[:, :, m_tok:].copy_(s_pk)
+                v_buf[:, :, m_tok:, :].copy_(pv_fp8)
+                sv_buf[:, :, m_blks:, :].copy_(s_pv)
+                q_q, s_q, k_q, s_k, v_fp8, s_v = _ops.qkv_sage_prep_deepgemm_fp8(
+                    x8, xs, qkv.w_fp8, qkv.w_sc,
+                    getattr(attn, "rdna4_q_norm_w", None),
+                    getattr(attn, "rdna4_k_norm_w", None),
+                    cos_t, sin_t, qkv.q_dim, qkv.k_dim,
+                    getattr(attn.norm_q, "eps", 1e-6),
+                    self.had_128, self.fp8_qk,
+                    k_buf, sk_buf, v_buf, sv_buf, t_pre,
+                )
+            else:
+                q_q, s_q, k_q, s_k, v_fp8, s_v = _ops.qkv_sage_prep_deepgemm_fp8(
+                    x8, xs, qkv.w_fp8, qkv.w_sc,
+                    getattr(attn, "rdna4_q_norm_w", None),
+                    getattr(attn, "rdna4_k_norm_w", None),
+                    cos_t, sin_t, qkv.q_dim, qkv.k_dim,
+                    getattr(attn.norm_q, "eps", 1e-6),
+                    self.had_128, self.fp8_qk,
+                )
             # Direct BSHD FP8 path when to_out[0] is RDNA4DeepGEMMLinear (0 transpose, 0 quant_act, 0 BF16 O!)
             to_out0 = attn.to_out[0]
             if hasattr(to_out0, "weight_fp8") and getattr(to_out0, "had_size", 0) == 0:
@@ -414,10 +426,6 @@ def optimize_qwen_image_21_transformer(
                                 and rotary_emb is not None and rotary_emb.is_complex()
                                 and (kv_cache_mode is None or (kv_cache_mode == "cached" and layer_cache is not None))
                             )
-                            if can_ultra and kv_cache_mode == "cached":
-                                pk, _ = layer_cache.get()
-                                if pk.size(1) % 64 != 0:
-                                    can_ultra = False
                             if can_ultra:
                                 if target_token_mask is None or kv_cache_mode == "cached":
                                     # Lossless PerChannel broadcast (4 x 8 KB L1-cached! Saves ~31 ms/step vs PerToken!)
@@ -447,15 +455,17 @@ def optimize_qwen_image_21_transformer(
                                         layer_cache._rdna4_preq = _ops.sage_prep_kv_prequant(pk_b, pv_b, proc.had_128, proc.fp8_qk)
                                         layer_cache._rdna4_preq_key = ckey
                                     pk_q, s_pk, pv_fp8, s_pv = layer_cache._rdna4_preq
-                                    # Zero-copy pre-allocated KV buffer: copy tiny prefix (0.5MB), L13 writes at offset t_pre!
+                                    # Permutation-invariant suffix KV: M_tok (multiple of 64) FIRST, ANY prompt length t_pre AFTER!
                                     hkv = qkv.k_dim // 128
+                                    m_blks = M_tok // 64
+                                    p_blks = (t_pre + 63) // 64
                                     k_buf, sk_buf, v_buf, sv_buf = proc._get_kv_bufs(
-                                        hidden_states.device, hkv, t_pre + M_tok, (t_pre // 64) + ((M_tok + 63) // 64)
+                                        hidden_states.device, hkv, M_tok + t_pre, m_blks + p_blks
                                     )
-                                    k_buf[:, :, :t_pre, :].copy_(pk_q)
-                                    sk_buf[:, :, :t_pre].copy_(s_pk)
-                                    v_buf[:, :, :t_pre, :].copy_(pv_fp8)
-                                    sv_buf[:, :, :(t_pre // 64), :].copy_(s_pv)
+                                    k_buf[:, :, M_tok:, :].copy_(pk_q)
+                                    sk_buf[:, :, M_tok:].copy_(s_pk)
+                                    v_buf[:, :, M_tok:, :].copy_(pv_fp8)
+                                    sv_buf[:, :, m_blks:, :].copy_(s_pv)
                                     q_q, s_q, k_q, s_k, v_fp8, s_v = _ops.qkv_sage_prep_deepgemm_fp8(
                                         x1_fp8, x1_sc, qkv.w_fp8, qkv.w_sc,
                                         getattr(blk.attn, "rdna4_q_norm_w", None),
@@ -718,3 +728,27 @@ def disable_adaln_cache(transformer: nn.Module) -> None:
 
 def optimize_qwen_image_21_vae(vae: nn.Module, dtype: torch.dtype = torch.float16) -> int:
     return patch_vae_fp16_rdna4(vae, dtype=dtype)
+
+
+@torch.no_grad()
+def optimize_qwen_image_21_pipeline(
+    pipe,
+    mode: str = "deepgemm_fp8",
+    use_sage_attn: bool = True,
+    had_size: int = 128,
+    vae_dtype: torch.dtype = torch.float16,
+    adaln_cache_thresh: float = 0.0,
+    total_steps: int = 8,
+) -> dict:
+    """One-line optimizer for QwenImage21Pipeline (both 40-step base & 8-step Turbo!):
+       - Default DiT: DeepGEMM 1x128x128x128 Block-Scaled FP8 GEMMs + INT8-QK/FP8-V Turbo SageAttention-2++
+       - Default VAE: FP16 + 62x L16b Fused Spatial RMSNorm+SiLU
+       - Optional:    RDNA4AdaLNCache (set adaln_cache_thresh=0.08 for 40-step base; 0.0 for exact 8-step Turbo!)
+    """
+    t_stats = optimize_qwen_image_21_transformer(
+        pipe.transformer, mode=mode, fuse_swiglu=True, use_sage_attn=use_sage_attn, had_size=had_size
+    )
+    v_norms = optimize_qwen_image_21_vae(pipe.vae, dtype=vae_dtype)
+    if adaln_cache_thresh > 0.0:
+        enable_adaln_cache(pipe.transformer, rel_l1_thresh=adaln_cache_thresh, total_steps=total_steps)
+    return {"transformer": t_stats, "vae_fused_norms": v_norms}
