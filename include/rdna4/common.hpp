@@ -75,6 +75,12 @@ __device__ __forceinline__ uint8_t f32_to_e2m1_rn(float x) {
     return sign | code;
 }
 
+__device__ __forceinline__ float e2m1_to_f32(uint8_t n) {
+    constexpr float LUT[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    float val = LUT[n & 7u];
+    return (n & 8u) ? -val : val;
+}
+
 // ---- Activations ----
 enum class Activation : int {
     None = 0,

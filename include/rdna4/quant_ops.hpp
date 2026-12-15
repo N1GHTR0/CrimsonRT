@@ -139,15 +139,40 @@ void quantize_nvfp4_1x16_kernel(const uint16_t* __restrict__ X,
     float amax16 = fmaxf(lamax, __shfl_xor(lamax, 1));
     amax16 = fmaxf(amax16, __shfl_xor(amax16, 2));
 
-    float raw_sc = fmaxf(amax16 / (6.0f * global_scale), 1e-6f);
-    uint8_t sc_e4m3 = f32_to_e4m3_rn(raw_sc);
-    float eff_sc = fmaxf(e4m3_to_f32(sc_e4m3) * global_scale, 1e-12f);
-    float inv_s = 1.0f / eff_sc;
+    // Four-Over-Six (4/6) MAE-optimal adaptive micro-block scaling (exact Inkling-2-Mini NVFP4 rule!):
+    // Compares E2M1 quantization MAE with max=6.0 vs max=4.0 across the 16-element micro-block (4 lanes).
+    uint8_t sc6 = f32_to_e4m3_rn(fmaxf(amax16 / (6.0f * global_scale), 1e-6f));
+    float eff6  = fmaxf(e4m3_to_f32(sc6) * global_scale, 1e-12f);
+    float inv6  = 1.0f / eff6;
+    uint8_t n6[4];
+    float mae6 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        n6[i] = f32_to_e2m1_rn(v[i] * inv6);
+        mae6 += fabsf(v[i] - e2m1_to_f32(n6[i]) * eff6);
+    }
+    mae6 += __shfl_xor(mae6, 1);
+    mae6 += __shfl_xor(mae6, 2);
 
-    uint8_t n0 = f32_to_e2m1_rn(v[0] * inv_s);
-    uint8_t n1 = f32_to_e2m1_rn(v[1] * inv_s);
-    uint8_t n2 = f32_to_e2m1_rn(v[2] * inv_s);
-    uint8_t n3 = f32_to_e2m1_rn(v[3] * inv_s);
+    uint8_t sc4 = f32_to_e4m3_rn(fmaxf(amax16 / (4.0f * global_scale), 1e-6f));
+    float eff4  = fmaxf(e4m3_to_f32(sc4) * global_scale, 1e-12f);
+    float inv4  = 1.0f / eff4;
+    uint8_t n4[4];
+    float mae4 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        n4[i] = f32_to_e2m1_rn(v[i] * inv4);
+        mae4 += fabsf(v[i] - e2m1_to_f32(n4[i]) * eff4);
+    }
+    mae4 += __shfl_xor(mae4, 1);
+    mae4 += __shfl_xor(mae4, 2);
+
+    bool use4 = (mae4 < mae6);
+    uint8_t sc_e4m3 = use4 ? sc4 : sc6;
+    uint8_t n0 = use4 ? n4[0] : n6[0];
+    uint8_t n1 = use4 ? n4[1] : n6[1];
+    uint8_t n2 = use4 ? n4[2] : n6[2];
+    uint8_t n3 = use4 ? n4[3] : n6[3];
     uint16_t packed = (uint16_t)((n0 | (n1 << 4)) | ((uint16_t)(n2 | (n3 << 4)) << 8));
     *reinterpret_cast<uint16_t*>(X_fp4 + (size_t)m * (K >> 1) + (k0 >> 1)) = packed;
     if ((lane & 3) == 0) {

@@ -39,6 +39,9 @@ sage_attention_prequant      = _ops.sage_attention_prequant
 sage_attention_prequant_bshd_fp8 = _ops.sage_attention_prequant_bshd_fp8
 vae_groupnorm_silu           = _ops.vae_groupnorm_silu
 vae_rmsnorm_silu             = _ops.vae_rmsnorm_silu
+quantize_mxfp8               = _ops.quantize_mxfp8
+moe_decode_nvfp4             = _ops.moe_decode_nvfp4
+moe_decode_mxfp8             = _ops.moe_decode_mxfp8
 
 __all__ = [
     "_ops",
@@ -60,6 +63,9 @@ __all__ = [
     "sage_attention_prequant_bshd_fp8",
     "vae_groupnorm_silu",
     "vae_rmsnorm_silu",
+    "quantize_mxfp8",
+    "moe_decode_nvfp4",
+    "moe_decode_mxfp8",
     "RDNA4DeepGEMMLinear",
     "RDNA4NVFP4Linear",
     "quantize_model_deepgemm_fp8",

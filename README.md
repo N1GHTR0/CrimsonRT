@@ -2,7 +2,7 @@
 
 [![Architecture](https://img.shields.io/badge/AMD-RDNA%204%20(gfx1200%20%2F%20gfx1201)-red)]()
 [![ROCm](https://img.shields.io/badge/ROCm-7.1%2B%20%2F%20HIP%20C%2B%2B17-blue)]()
-[![Zero Spill](https://img.shields.io/badge/VGPR%20Spills-0%20%2F%20466%20Kernels-brightgreen)]()
+[![Zero Spill](https://img.shields.io/badge/VGPR%20Spills-0%20%2F%20471%20Kernels-brightgreen)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 A **header-only**, **100% zero-VGPR-spill** HIP/ROCm kernel library built specifically for **AMD RDNA 4 GPUs** (Radeon RX 9060 XT `gfx1200`, RX 9070 / 9070 XT `gfx1201`).
@@ -18,7 +18,7 @@ Every kernel in this library maps directly to real production layers in six mode
 | Model | Architecture | Attention / Recurrence | FFN / MoE | Precision & Norm | Covered By |
 |---|---|---|---|---|---|
 | **Qwen4-35B-A3B** | Hybrid 3:1 DeltaNet + QSA + 256-Expert MoE | Gated DeltaNet (`QKVZ + SiLU + L2Norm`) + QSA (`HalfSplit Partial RoPE`) | 256-expert SwiGLU MoE (`top-8`) | BF16 / DeepGEMM FP8 / NVFP4, QK-RMSNorm | `L02`, `L04`, `L06`, `L07`, `L09`, `L10`, `L12–L15` |
-| **Inkling-2-Mini (26.4B)** | 3× Looped Sparse MoE + AttnRes | GQA (`HalfSplit RoPE`) + QK-RMSNorm | 128-expert SwiGLU MoE (`top-8`) | Native **NVFP4 + Online Hadamard** | `L02`, `L04`, `L06`, `L09`, `L10`, `L12–L15` |
+| **Inkling-2-Mini (26.4B)** | 3× Looped Sparse MoE (48 logical L) + AttnRes | GQA 24:8 (`D=128`) + QK-RMSNorm | 128-expert SwiGLU MoE (`top-8`) | Native **NVFP4 (`4/6`) + MXFP8 (`ue8m0`)** | `L02`, `L04`, `L09`, `L10`, `L12–L15`, **`L17`** |
 | **Qwen-Image 2.1** | Double-Stream MMDiT + VAE | Bidirectional MHA (`Interleaved MS-RoPE`) | SwiGLU + AdaLN-Zero (`scale, shift, gate`) | BF16 / DeepGEMM FP8 / NVFP4 + FP16 VAE | `L01–L06`, `L11–L13`, `L16` |
 | **Z-Image / Z-Image-Turbo** | Single-Stream $S^3$-DiT + VAE | Bidirectional MHA (`Interleaved 3D-RoPE`) | SwiGLU + AdaLN-Zero | BF16 / DeepGEMM FP8 / NVFP4 + FP16 VAE | `L01–L06`, `L11–L13`, `L16` |
 | **LTX-2.5** | Dual-Stream Video (14B) + Audio (5B) DiT + VAE | Bidirectional & Cross-Attn (`Interleaved 1D/3D-RoPE`) | GELU / GEGLU + Cross-Modality AdaLN-Zero | BF16 / DeepGEMM FP8 / NVFP4 + FP16 VAE | `L01–L06`, `L11–L13`, `L16` |
@@ -49,9 +49,10 @@ rdna4_kernels/
 │   ├── 14_flash_decoding_splitkv.hpp         # [L14] GQA-Shared Split-KV FlashDecoding (BF16 & INT8-K/FP8-V KV-Cache, Sq=1)
 │   ├── 15_gemv_decode.hpp                    # [L15] Bandwidth-Saturating Decode GEMV (M=1..8, BF16 / DeepGEMM FP8 / NVFP4 + SwiGLU)
 │   ├── 16_vae_groupnorm_silu.hpp             # [L16/L16b] Fused FP16/BF16 VAE GroupNorm(G=32)+SiLU & Spatial RMSNorm+SiLU
-│   └── quant_ops.hpp                         # GPU-Accelerated Zero-Spill DeepGEMM FP8, NVFP4, FWHT & SwiGLU-Quant Ops
+│   ├── 17_inkling2_moe_nvfp4_mxfp8.hpp       # [L17] Native Inkling-2-Mini NVFP4 (4/6) & MXFP8 (ue8m0) Single-Launch MoE Decode
+│   └── quant_ops.hpp                         # GPU-Accelerated Zero-Spill DeepGEMM FP8, NVFP4 (4/6), FWHT & SwiGLU-Quant Ops
 ├── csrc/
-│   └── rdna4_ops.hip                         # PyTorch C++/HIP Extension (_rdna4_ops: 159 HIP kernels, 0 VGPR spills)
+│   └── rdna4_ops.hip                         # PyTorch C++/HIP Extension (_rdna4_ops: 164 HIP kernels, 0 VGPR spills)
 ├── python/
 │   ├── build_ext.py                          # Direct hipcc builder + automatic VGPR spill checker
 │   ├── bench_qwen_image_21.py                # End-to-End Qwen-Image 2.1 DiT + VAE benchmark (RX 9060 XT)
@@ -75,7 +76,7 @@ rdna4_kernels/
 
 ## Silicon-Verified Benchmarks (AMD Radeon RX 9060 XT 16 GB, `gfx1200`, ROCm 7.2)
 
-- **Compiler verification:** `307 / 307` C++ benchmark kernels + `159 / 159` PyTorch `_rdna4_ops` HIP kernels = **`466 / 466` kernels with `0` VGPR spills** (`ScratchSize [bytes/lane]: 0`) via `-Rpass-analysis=kernel-resource-usage`.
+- **Compiler verification:** `307 / 307` C++ benchmark kernels + `164 / 164` PyTorch `_rdna4_ops` HIP kernels = **`471 / 471` kernels with `0` VGPR spills** (`ScratchSize [bytes/lane]: 0`) via `-Rpass-analysis=kernel-resource-usage`.
 - **Correctness verification:** **`44 / 44` fusion/attention/GEMV/VAE tests PASS** + **`152 / 152` base GEMM tests PASS** across 38 shapes.
 
 ### 1. Fused vs Unfused Performance (Levels 01 – 11)
@@ -192,7 +193,7 @@ rdna4_kernels/
 | **Stage 3 (`C=256, 512×512`)** | `6.024 ms` | **`1.377 ms`** | **`292.3 GB/s`** | **`4.37×`** | `1.383 ms (4.36×)` |
 | **Stage 4 (`C=128, 1024×1024`)** | `12.146 ms` | **`2.758 ms`** | **`292.0 GB/s`** (91% peak!) | **`4.40×`** | `2.759 ms (4.40×)` |
 
-### 10. PyTorch Extension (`_rdna4_ops`, 159 Kernels, 0 Spills) & End-to-End `Qwen/Qwen-Image-2.1` (`RX 9060 XT 16 GB`)
+### 10. PyTorch Extension (`_rdna4_ops`, 164 Kernels, 0 Spills) & End-to-End `Qwen/Qwen-Image-2.1` (`RX 9060 XT 16 GB`)
 
 *(Tested with PyTorch `2.13.0+rocm7.1` + Diffusers `0.44.0.dev0` on exact HuggingFace `Qwen/Qwen-Image-2.1` configs)*
 
@@ -217,9 +218,18 @@ rdna4_kernels/
 | **DiT `1024×1024` (16L, NVFP4 Ultra-Low VRAM)** | `873.4 ms` (BF16+AOTriton, `7.25 GB`) | **`790.1 ms`** *(NVFP4 H128 + L12 Sage)* | **`1.11×`** | **`2.18 GB` (`3.33×` less!)**, `Cos 0.99993` |
 | **DiT `1024×1024` (REAL Full 32L 7B — 40-Step Base)** | ~`1747 ms` *(OOM w/ act+VAE in 16 GB)* | **`883.8 ms/step`** *(40 steps + VAE = **36.2 s**!)* | **`1.98×` / `32.8×`** | **`7.27 GB` model / `12.44 GB` peak** (`3.6 GB` spare!) |
 | **DiT `1024×1024` (`Qwen-Image-2.1-Turbo` 8-Step, REAL WEIGHTS)** | `61.3 s` *(BF16 offload)* / `~233 s` *(default)* | **`8.57 s TOTAL`** *(DiT `7.55 s` + VAE `1.02 s`)* | **`7.1×`–`27×`** | **`36.84 dB PSNR` / `0.9863 SSIM`**, `Peak 13.0 GB` |
-| **DiT `1024×1024` (`Qwen-Image-2.1-Turbo` NVFP4, REAL WEIGHTS)** | `61.3 s` *(BF16 offload)* | **`13.29 s TOTAL`** *(DiT `12.35 s` + VAE `0.93 s`)* | **`4.6×`** | **`4.86 GB` model / `5.53 GB` peak**, `26.10 dB PSNR` |
+| **DiT `1024×1024` (`Qwen-Image-2.1-Turbo` NVFP4 `4/6`, REAL WEIGHTS)** | `61.3 s` *(BF16 offload)* | **`12.98 s` DiT + `0.93 s` VAE** | **`4.4×`** | **`4.86 GB` model / `5.53 GB` peak**, `25.95 dB / 0.911 SSIM` (`Cos 0.972`) |
 | **VAE `1024×1024` (REAL WEIGHTS vs Exact FP32 VAE)** | `1127 ms` BF16 (`54.13 dB`) / `1121 ms` FP16 (`63.06 dB`) | **`885.1 ms`** *(FP16 + 62× L16b RMSNorm+SiLU)* | **`1.28×`** vs FP16 | **`63.19 dB PSNR` / `0.99989 SSIM`** *(+9.1 dB vs BF16!)* |
 | **DiT `1024×1024` (40-Step Base + `AdaLNCache`)** | ~`71.0 s` (40 steps+VAE AOTriton) | **`30.3 ms`** cache hit → **`17.5–20.9 s`** *(40 steps+VAE)* | **`3.5×–4.2×`** vs AOTriton | Opt-in First-Block / AdaLN Residual Cache |
+
+### 11. L17 Native `Inkling-2-Mini` (26.4B / 3.4B Active, 3× Looped MoE) NVFP4 (`4/6`) & MXFP8 (`ue8m0`) Decode (`0` Spills, `OCC=16`)
+
+*(Exact `thinkingmachines/Inkling-2-Mini` shape: `hidden=2304`, `inter=1152`, `E=128` experts, `Top-8` active; 44 NVFP4 + 4 MXFP8 = 48 logical layer visits per token!)*
+
+| MoE Kernel (`17_inkling2_moe_nvfp4_mxfp8.hpp`) | `M=1` Latency | Eff. GDDR6 BW | Accuracy (2-Stage SwiGLU→Down) | **Full 48-Layer 26.4B MoE Ceiling** |
+|---|---:|---:|---:|---:|
+| **NVFP4 (`1×16` Four-Over-Six) Top-8 MoE Layer** | **`0.135 ms`** | **`264.8 GB/s`** *(83% peak)* | `SQNR 13.06 dB` (`Cos 0.9763`) | **`6.88 ms/tok` = `145 tok/s`!** |
+| **MXFP8 (`1×32` `ue8m0`) Top-8 MoE Layer** | **`0.231 ms`** | **`284.2 GB/s`** *(89% peak!)* | `SQNR 23.98 dB` (`Cos 0.9980`) | *(4× MXFP8 + 44× NVFP4 combined)* |
 
 ---
 

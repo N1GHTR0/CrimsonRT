@@ -21,6 +21,7 @@
 #include "rdna4/14_flash_decoding_splitkv.hpp"
 #include "rdna4/15_gemv_decode.hpp"
 #include "rdna4/16_vae_groupnorm_silu.hpp"
+#include "rdna4/17_inkling2_moe_nvfp4_mxfp8.hpp"
 
 namespace {
 
@@ -589,6 +590,75 @@ torch::Tensor vae_rmsnorm_silu_op(
     return Y;
 }
 
+// ============================================================================
+// 5. L17 Inkling-2-Mini Native NVFP4 (4/6) & MXFP8 (ue8m0) Sparse MoE Decode
+// ============================================================================
+std::tuple<torch::Tensor, torch::Tensor> quantize_mxfp8_op(torch::Tensor X) {
+    TORCH_CHECK(X.is_cuda() && X.scalar_type() == torch::kBFloat16, "X must be CUDA BF16");
+    auto Xc = X.contiguous();
+    int K = (int)Xc.size(-1), M = (int)(Xc.numel() / K);
+    auto opts_u8 = torch::TensorOptions().dtype(torch::kUInt8).device(X.device());
+    auto X_fp8 = torch::empty({M, K}, opts_u8);
+    auto sX    = torch::empty({M, K / 32}, opts_u8);
+    rdna4::quantize_mxfp8_1x32(bf16_ptr(Xc), u8_mut_ptr(X_fp8), u8_mut_ptr(sX), M, K, cur_stream());
+    return std::make_tuple(X_fp8, sX);
+}
+
+torch::Tensor moe_decode_nvfp4_op(
+    torch::Tensor X_bf16, torch::Tensor topk_ids, torch::Tensor topk_weights,
+    torch::Tensor W13_fp4, torch::Tensor sW13, std::optional<torch::Tensor> gs_w13_opt,
+    torch::Tensor W2_fp4, torch::Tensor sW2, std::optional<torch::Tensor> gs_w2_opt,
+    double gscale_x, double gscale_h) {
+    auto Xc = X_bf16.contiguous();
+    auto ids = topk_ids.to(torch::kInt32).contiguous();
+    auto wts = topk_weights.to(torch::kFloat32).contiguous();
+    int M = (int)Xc.size(0), K = (int)Xc.size(1), TOPK = (int)ids.size(1);
+    int N = (int)W13_fp4.size(1) / 2;
+    auto opts_u8   = torch::TensorOptions().dtype(torch::kUInt8).device(Xc.device());
+    auto opts_bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(Xc.device());
+    auto X_fp4 = torch::empty({M, K / 2}, opts_u8);
+    auto sX    = torch::empty({M, K / 16}, opts_u8);
+    auto H     = torch::empty({M * TOPK, N}, opts_bf16);
+    auto H_fp4 = torch::empty({M * TOPK, N / 2}, opts_u8);
+    auto sH    = torch::empty({M * TOPK, N / 16}, opts_u8);
+    auto Y     = torch::empty({M, K}, opts_bf16);
+    torch::Tensor g13c, g2c;
+    const float *p13 = nullptr, *p2 = nullptr;
+    if (gs_w13_opt.has_value() && gs_w13_opt->defined()) { g13c = gs_w13_opt->contiguous(); p13 = f32_ptr(g13c); }
+    if (gs_w2_opt.has_value()  && gs_w2_opt->defined())  { g2c  = gs_w2_opt->contiguous();  p2  = f32_ptr(g2c); }
+    hipStream_t st = cur_stream();
+    rdna4::quantize_nvfp4_1x16(bf16_ptr(Xc), u8_mut_ptr(X_fp4), u8_mut_ptr(sX), M, K, (float)gscale_x, 0, st);
+    rdna4::moe_decode_w13_swiglu_nvfp4(u8_ptr(X_fp4), u8_ptr(sX), ids.data_ptr<int32_t>(), u8_ptr(W13_fp4), u8_ptr(sW13), p13, bf16_mut_ptr(H), M, TOPK, N, K, (float)gscale_x, st);
+    rdna4::quantize_nvfp4_1x16(bf16_ptr(H), u8_mut_ptr(H_fp4), u8_mut_ptr(sH), M * TOPK, N, (float)gscale_h, 0, st);
+    rdna4::moe_decode_w2_accum_nvfp4(u8_ptr(H_fp4), u8_ptr(sH), ids.data_ptr<int32_t>(), f32_ptr(wts), u8_ptr(W2_fp4), u8_ptr(sW2), p2, bf16_mut_ptr(Y), M, TOPK, K, N, (float)gscale_h, st);
+    return Y;
+}
+
+torch::Tensor moe_decode_mxfp8_op(
+    torch::Tensor X_bf16, torch::Tensor topk_ids, torch::Tensor topk_weights,
+    torch::Tensor W13_fp8, torch::Tensor sW13,
+    torch::Tensor W2_fp8, torch::Tensor sW2) {
+    auto Xc = X_bf16.contiguous();
+    auto ids = topk_ids.to(torch::kInt32).contiguous();
+    auto wts = topk_weights.to(torch::kFloat32).contiguous();
+    int M = (int)Xc.size(0), K = (int)Xc.size(1), TOPK = (int)ids.size(1);
+    int N = (int)W13_fp8.size(1) / 2;
+    auto opts_u8   = torch::TensorOptions().dtype(torch::kUInt8).device(Xc.device());
+    auto opts_bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(Xc.device());
+    auto X_fp8 = torch::empty({M, K}, opts_u8);
+    auto sX    = torch::empty({M, K / 32}, opts_u8);
+    auto H     = torch::empty({M * TOPK, N}, opts_bf16);
+    auto H_fp8 = torch::empty({M * TOPK, N}, opts_u8);
+    auto sH    = torch::empty({M * TOPK, N / 32}, opts_u8);
+    auto Y     = torch::empty({M, K}, opts_bf16);
+    hipStream_t st = cur_stream();
+    rdna4::quantize_mxfp8_1x32(bf16_ptr(Xc), u8_mut_ptr(X_fp8), u8_mut_ptr(sX), M, K, st);
+    rdna4::moe_decode_w13_swiglu_mxfp8(u8_ptr(X_fp8), u8_ptr(sX), ids.data_ptr<int32_t>(), u8_ptr(W13_fp8), u8_ptr(sW13), bf16_mut_ptr(H), M, TOPK, N, K, st);
+    rdna4::quantize_mxfp8_1x32(bf16_ptr(H), u8_mut_ptr(H_fp8), u8_mut_ptr(sH), M * TOPK, N, st);
+    rdna4::moe_decode_w2_accum_mxfp8(u8_ptr(H_fp8), u8_ptr(sH), ids.data_ptr<int32_t>(), f32_ptr(wts), u8_ptr(W2_fp8), u8_ptr(sW2), bf16_mut_ptr(Y), M, TOPK, K, N, st);
+    return Y;
+}
+
 } // anonymous namespace
 
 PYBIND11_MODULE(_rdna4_ops, m) {
@@ -662,4 +732,14 @@ PYBIND11_MODULE(_rdna4_ops, m) {
     m.def("vae_rmsnorm_silu", &vae_rmsnorm_silu_op,
           py::arg("X"), py::arg("gamma") = py::none(), py::arg("bias") = py::none(),
           py::arg("eps") = 1e-12, py::arg("fuse_silu") = true);
+
+    m.def("quantize_mxfp8", &quantize_mxfp8_op, py::arg("X"));
+    m.def("moe_decode_nvfp4", &moe_decode_nvfp4_op,
+          py::arg("X_bf16"), py::arg("topk_ids"), py::arg("topk_weights"),
+          py::arg("W13_fp4"), py::arg("sW13"), py::arg("gs_w13") = py::none(),
+          py::arg("W2_fp4"), py::arg("sW2"), py::arg("gs_w2") = py::none(),
+          py::arg("gscale_x") = 1.0 / 64.0, py::arg("gscale_h") = 1.0 / 64.0);
+    m.def("moe_decode_mxfp8", &moe_decode_mxfp8_op,
+          py::arg("X_bf16"), py::arg("topk_ids"), py::arg("topk_weights"),
+          py::arg("W13_fp8"), py::arg("sW13"), py::arg("W2_fp8"), py::arg("sW2"));
 }
