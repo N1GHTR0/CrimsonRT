@@ -213,10 +213,10 @@ rdna4_kernels/
 |---|---:|---:|---:|---:|
 | **VAE Decode `512×512`** | `4989.1 ms` (FP32) / `260.7 ms` (FP16) | **`207.2 ms`** *(FP16 + 62× L16b RMSNorm+SiLU)* | **`24.08×`** vs FP32 / **`1.26×`** vs FP16 | `44.41 dB` vs FP32 (`53.34 dB` vs FP16) |
 | **VAE Decode `1024×1024`** | **OOM (>16 GB)** (FP32) / `1120.6 ms` (FP16) | **`878.6 ms`** *(FP16 + 62× L16b RMSNorm+SiLU)* | **Fits untiled!** / **`1.28×`** vs FP16 | `53.22 dB` vs FP16 |
-| **DiT `1024×1024` (1-Layer Pure HIP C++)** | `51.38 ms` (BF16+AOTriton) | **`26.96 ms`** *(AdaLN+L13+L12-BSHD-FP8+95T-MLP)* | **`1.91×`** | `Cos 0.99999` (`0` PyTorch compute ops!) |
-| **DiT `1024×1024` (16L, vs Default SDPA)** | `14,496.8 ms` (BF16, `7.25 GB`) | **`506.4 ms`** *(DeepFP8 + L13 + L12 + 95T-MLP)* | **`28.63×`** | **`3.78 GB` (`1.92×` less)**, `Cos 0.99998` |
+| **DiT `1024×1024` (8L Exact Lossless Pure-HIP)** | `440.1 ms` (BF16+AOTriton) | **`221.0 ms`** *(PerCh AdaLN + Zero-Copy L13 + L12-FP8)* | **`1.99×`** | **`Cos 0.99999`** (`0` PyTorch compute ops!) |
 | **DiT `1024×1024` (16L, NVFP4 Ultra-Low VRAM)** | `873.4 ms` (BF16+AOTriton, `7.25 GB`) | **`790.1 ms`** *(NVFP4 H128 + L12 Sage)* | **`1.11×`** | **`2.18 GB` (`3.33×` less!)**, `Cos 0.99993` |
-| **DiT `1024×1024` (REAL Full 32L 7B)** | ~`1747 ms` *(OOM w/ act+VAE in 16 GB)* | **`934.9 ms/step`** *(40 steps + VAE = **38.3 s**!)* | **`1.87×` / `31.0×`** | **`7.27 GB` model / `12.51 GB` peak** (`3.5 GB` spare!) |
+| **DiT `1024×1024` (REAL Full 32L 7B — Exact)** | ~`1747 ms` *(OOM w/ act+VAE in 16 GB)* | **`883.8 ms/step`** *(40 steps + VAE = **36.2 s**!)* | **`1.98×` / `32.8×`** | **`7.27 GB` model / `12.44 GB` peak** (`3.6 GB` spare!) |
+| **DiT `1024×1024` (REAL Full 32L 7B + `AdaLNCache`)** | ~`71.0 s` (40 steps+VAE AOTriton) | **`30.3 ms`** cache hit → **`17.5–20.9 s`** *(40 steps+VAE)* | **`3.5×–4.2×`** vs AOTriton | Opt-in First-Block / AdaLN Residual Cache |
 
 ---
 
@@ -255,8 +255,10 @@ MIOPEN_FIND_MODE=FAST TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 \
 ```python
 import rdna4_kernels as r4
 
-# 1. Accelerate QwenImage21Transformer2DModel (DeepGEMM FP8 + L13 7-in-1 + L12 Turbo Sage + 95T MLP)
+# 1. Accelerate QwenImage21Transformer2DModel (Exact Lossless Pure-HIP: 883.8 ms/step on RX 9060 XT!)
 r4.optimize_qwen_image_21_transformer(pipe.transformer, mode="deepgemm_fp8", use_sage_attn=True)
+# Optional: enable First-Block / AdaLN Residual Cache (~17.5-20.9s total 40-step 1024x1024!)
+# r4.enable_adaln_cache(pipe.transformer, rel_l1_thresh=0.08, total_steps=40)
 # Or ultra-low-VRAM 4-bit mode (3.33x less VRAM):
 # r4.optimize_qwen_image_21_transformer(pipe.transformer, mode="nvfp4", use_sage_attn=True)
 

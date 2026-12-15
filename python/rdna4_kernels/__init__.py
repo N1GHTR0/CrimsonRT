@@ -11,9 +11,13 @@ from .attention import rdna4_sdpa, SageAttentionSDPAContext
 from .qwen_image_21 import (
     RDNA4DeepGEMMSwiGLU,
     RDNA4QwenImage21AttnProcessor,
+    RDNA4AdaLNCache,
     set_qwen_image_21_sage_attention,
     optimize_qwen_image_21_transformer,
     optimize_qwen_image_21_vae,
+    enable_adaln_cache,
+    reset_adaln_cache,
+    disable_adaln_cache,
 )
 
 quantize_act_deepgemm_fp8    = _ops.quantize_act_deepgemm_fp8
@@ -42,6 +46,8 @@ __all__ = [
     "quantize_nvfp4",
     "fwht_inplace",
     "swiglu_quant_deepgemm_fp8",
+    "adaln_quant_deepgemm_fp8",
+    "gated_residual_add_bf16",
     "gemm_bf16",
     "gemm_deepgemm_fp8",
     "gemm_adaln_residual_deepgemm_fp8",
@@ -50,6 +56,7 @@ __all__ = [
     "sage_attention_bf16",
     "qkv_sage_prep_deepgemm_fp8",
     "sage_attention_prequant",
+    "sage_attention_prequant_bshd_fp8",
     "vae_groupnorm_silu",
     "vae_rmsnorm_silu",
     "RDNA4DeepGEMMLinear",
@@ -63,7 +70,11 @@ __all__ = [
     "SageAttentionSDPAContext",
     "RDNA4DeepGEMMSwiGLU",
     "RDNA4QwenImage21AttnProcessor",
+    "RDNA4AdaLNCache",
     "set_qwen_image_21_sage_attention",
     "optimize_qwen_image_21_transformer",
     "optimize_qwen_image_21_vae",
+    "enable_adaln_cache",
+    "reset_adaln_cache",
+    "disable_adaln_cache",
 ]

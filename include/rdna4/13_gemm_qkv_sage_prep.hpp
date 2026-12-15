@@ -41,9 +41,9 @@ __device__ __forceinline__ void qkv_sage_prep_epilogue_128x128(
     float*   __restrict__ sQ,      // [Hq,  M]      FP32
     uint8_t* __restrict__ K_q,     // [Hkv, M, 128] INT8 or FP8 (BHSD!)
     float*   __restrict__ sK,      // [Hkv, M]      FP32
-    uint8_t* __restrict__ V_fp8,   // [Hv,  M, 128] OCP FP8 E4M3 (BHSD!)
-    float*   __restrict__ sV,      // [Hv,  ceil(M/64), 128] FP32 (64x1 block-scaled!)
-    int M, int q_cols, int k_cols, int rotary_dim, float eps) {
+    uint8_t* __restrict__ V_fp8,   // [Hv,  kv_prefix + M, 128] OCP FP8 E4M3 (BHSD!)
+    float*   __restrict__ sV,      // [Hv,  kv_prefix/64 + ceil(M/64), 128] FP32 (64x1 block-scaled!)
+    int M, int q_cols, int k_cols, int rotary_dim, float eps, int kv_prefix = 0) {
 
     // CTA-uniform Q / K / V classification -> ZERO warp divergence!
     bool is_q  = (bn < q_cols);
@@ -56,8 +56,13 @@ __device__ __forceinline__ void qkv_sage_prep_epilogue_128x128(
     if (is_qk) {
         // ---- Q / K Path: QK-RMSNorm -> RoPE -> H128 Hadamard -> 1x128 INT8/FP8 -> BHSD ----
         int h_idx = is_q ? (bn >> 7) : ((bn - q_cols) >> 7);
-        uint8_t* dst_q = (is_q ? Q_q : K_q) + (size_t)h_idx * M * 128;
-        float*   dst_s = (is_q ? sQ  : sK)  + (size_t)h_idx * M;
+        size_t kv_stride = (size_t)(kv_prefix + M);
+        uint8_t* dst_q = is_q
+            ? (Q_q + (size_t)h_idx * M * 128)
+            : (K_q + ((size_t)h_idx * kv_stride + (size_t)kv_prefix) * 128);
+        float*   dst_s = is_q
+            ? (sQ  + (size_t)h_idx * M)
+            : (sK  + ((size_t)h_idx * kv_stride + (size_t)kv_prefix));
         const uint16_t* norm_w = is_q ? q_norm_w : k_norm_w;
 
         float g[4] = {1.0f, 1.0f, 1.0f, 1.0f};
@@ -162,11 +167,12 @@ __device__ __forceinline__ void qkv_sage_prep_epilogue_128x128(
             }
         }
     } else {
-        // ---- V Path: Direct 64x1 Per-KV-Block Per-Channel Block-Scaled FP8 -> BHSD [Hv, M, 128] ----
+        // ---- V Path: Direct 64x1 Per-KV-Block Per-Channel Block-Scaled FP8 -> BHSD [Hv, kv_prefix + M, 128] ----
         int h_v = (bn - q_cols - k_cols) >> 7;
-        int num_kv_blks = (M + 63) / 64;
-        uint8_t* dst_v  = V_fp8 + (size_t)h_v * M * 128;
-        float*   dst_sv = sV    + (size_t)h_v * num_kv_blks * 128;
+        int pre_blks    = kv_prefix >> 6;
+        int num_kv_blks = pre_blks + ((M + 63) / 64);
+        uint8_t* dst_v  = V_fp8 + ((size_t)h_v * (size_t)(kv_prefix + M) + (size_t)kv_prefix) * 128;
+        float*   dst_sv = sV    + ((size_t)h_v * (size_t)num_kv_blks + (size_t)pre_blks) * 128;
 
         // 2 passes of 64 rows each (exact 64-token KV blocks: kv_sub=0 -> rows 0..63, kv_sub=1 -> rows 64..127!)
         #pragma unroll
@@ -216,7 +222,7 @@ void qkv_sage_prep_bf16_128x128x32(
     uint8_t* __restrict__ Q_q, float* __restrict__ sQ,
     uint8_t* __restrict__ K_q, float* __restrict__ sK,
     uint8_t* __restrict__ V_fp8, float* __restrict__ sV,
-    int M, int N, int K, int q_cols, int k_cols, int rotary_dim, float eps) {
+    int M, int N, int K, int q_cols, int k_cols, int rotary_dim, float eps, int kv_prefix = 0) {
 
     constexpr int BM = 128, BN = 128, BK = 32;
     __shared__ union {
@@ -353,7 +359,7 @@ void qkv_sage_prep_fp8_128x128x64(
     uint8_t* __restrict__ Q_q, float* __restrict__ sQ,
     uint8_t* __restrict__ K_q, float* __restrict__ sK,
     uint8_t* __restrict__ V_fp8, float* __restrict__ sV,
-    int M, int N, int K, int q_cols, int k_cols, int rotary_dim, float eps) {
+    int M, int N, int K, int q_cols, int k_cols, int rotary_dim, float eps, int kv_prefix = 0) {
 
     constexpr int BM = 128, BN = 128, BK = 64;
     __shared__ union {
@@ -652,7 +658,7 @@ void qkv_sage_prep_deepgemm_128x128x64(
     uint8_t* __restrict__ Q_q, float* __restrict__ sQ,
     uint8_t* __restrict__ K_q, float* __restrict__ sK,
     uint8_t* __restrict__ V_fp8, float* __restrict__ sV,
-    int M, int N, int K, int q_cols, int k_cols, int rotary_dim, float eps) {
+    int M, int N, int K, int q_cols, int k_cols, int rotary_dim, float eps, int kv_prefix = 0) {
 
     constexpr int BM = 128, BN = 128;
     __shared__ union {
@@ -782,7 +788,7 @@ void qkv_sage_prep_deepgemm_128x128x64(
     qkv_sage_prep_epilogue_128x128<ROPE, QMODE, HAD_SIZE>(
         lds.sEpi, lds.sV64, acc, bm, bn, tid, wid, lane, half, idx,
         q_norm_w, k_norm_w, cos_table, sin_table,
-        Q_q, sQ, K_q, sK, V_fp8, sV, M, q_cols, k_cols, rotary_dim, eps);
+        Q_q, sQ, K_q, sK, V_fp8, sV, M, q_cols, k_cols, rotary_dim, eps, kv_prefix);
 }
 
 } // namespace detail
@@ -826,11 +832,11 @@ inline void gemm_qkv_sage_prep_deepgemm_fp8(
     const float* cos_table, const float* sin_table,
     uint8_t* Q_q, float* sQ, uint8_t* K_q, float* sK, uint8_t* V_fp8, float* sV,
     int M, int N, int K, int q_cols, int k_cols,
-    int rotary_dim = 128, float eps = 1e-6f, hipStream_t stream = 0) {
+    int rotary_dim = 128, float eps = 1e-6f, hipStream_t stream = 0, int kv_prefix = 0) {
     dim3 grid((N + 127) / 128, (M + 127) / 128);
     detail::qkv_sage_prep_deepgemm_128x128x64<ROPE, QMODE, HAD_SIZE, 8><<<grid, 256, 0, stream>>>(
         X, W_qkv, scaleX, scaleW, q_norm_w, k_norm_w, cos_table, sin_table,
-        Q_q, sQ, K_q, sK, V_fp8, sV, M, N, K, q_cols, k_cols, rotary_dim, eps);
+        Q_q, sQ, K_q, sK, V_fp8, sV, M, N, K, q_cols, k_cols, rotary_dim, eps, kv_prefix);
 }
 
 template <RopeStyle ROPE = RopeStyle::Interleaved, QKQuantMode QMODE = QKQuantMode::INT8, int HAD_SIZE = 128>

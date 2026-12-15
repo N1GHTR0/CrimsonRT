@@ -384,7 +384,12 @@ qkv_sage_prep_deepgemm_fp8_op(
     std::optional<torch::Tensor> q_norm_w_opt,
     std::optional<torch::Tensor> k_norm_w_opt,
     torch::Tensor cos_table, torch::Tensor sin_table,
-    int q_cols, int k_cols, double eps, bool had_128, bool fp8_qk) {
+    int q_cols, int k_cols, double eps, bool had_128, bool fp8_qk,
+    std::optional<torch::Tensor> K_buf_opt,
+    std::optional<torch::Tensor> sK_buf_opt,
+    std::optional<torch::Tensor> V_buf_opt,
+    std::optional<torch::Tensor> sV_buf_opt,
+    int kv_prefix) {
     auto Xc = X_fp8.contiguous(), sXc = scaleX.contiguous();
     auto Wc = W_qkv_fp8.contiguous(), sWc = scaleW.contiguous();
     auto cc = cos_table.contiguous(), sc = sin_table.contiguous();
@@ -396,10 +401,10 @@ qkv_sage_prep_deepgemm_fp8_op(
     auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(X_fp8.device());
     auto Q_q   = torch::empty({1, Hq,  M, 128}, opts_u8);
     auto sQ    = torch::empty({1, Hq,  M},      opts_f32);
-    auto K_q   = torch::empty({1, Hkv, M, 128}, opts_u8);
-    auto sK    = torch::empty({1, Hkv, M},      opts_f32);
-    auto V_fp8 = torch::empty({1, Hv,  M, 128}, opts_u8);
-    auto sV    = torch::empty({1, Hv,  num_blks, 128}, opts_f32);
+    auto K_q   = (K_buf_opt.has_value()  && K_buf_opt->defined())  ? *K_buf_opt  : torch::empty({1, Hkv, kv_prefix + M, 128}, opts_u8);
+    auto sK    = (sK_buf_opt.has_value() && sK_buf_opt->defined()) ? *sK_buf_opt : torch::empty({1, Hkv, kv_prefix + M},      opts_f32);
+    auto V_fp8 = (V_buf_opt.has_value()  && V_buf_opt->defined())  ? *V_buf_opt  : torch::empty({1, Hv,  kv_prefix + M, 128}, opts_u8);
+    auto sV    = (sV_buf_opt.has_value() && sV_buf_opt->defined()) ? *sV_buf_opt : torch::empty({1, Hv,  (kv_prefix / 64) + num_blks, 128}, opts_f32);
 
     torch::Tensor qnc, knc;
     const uint16_t* qnp = nullptr;
@@ -409,11 +414,11 @@ qkv_sage_prep_deepgemm_fp8_op(
 
     hipStream_t st = cur_stream();
     if (!fp8_qk) {
-        if (had_128) rdna4::gemm_qkv_sage_prep_deepgemm_fp8<rdna4::RopeStyle::Interleaved, rdna4::QKQuantMode::INT8, 128>(u8_ptr(Xc), f32_ptr(sXc), u8_ptr(Wc), f32_ptr(sWc), qnp, knp, f32_ptr(cc), f32_ptr(sc), u8_mut_ptr(Q_q), f32_mut_ptr(sQ), u8_mut_ptr(K_q), f32_mut_ptr(sK), u8_mut_ptr(V_fp8), f32_mut_ptr(sV), M, N, K, q_cols, k_cols, 128, (float)eps, st);
-        else         rdna4::gemm_qkv_sage_prep_deepgemm_fp8<rdna4::RopeStyle::Interleaved, rdna4::QKQuantMode::INT8, 0>  (u8_ptr(Xc), f32_ptr(sXc), u8_ptr(Wc), f32_ptr(sWc), qnp, knp, f32_ptr(cc), f32_ptr(sc), u8_mut_ptr(Q_q), f32_mut_ptr(sQ), u8_mut_ptr(K_q), f32_mut_ptr(sK), u8_mut_ptr(V_fp8), f32_mut_ptr(sV), M, N, K, q_cols, k_cols, 128, (float)eps, st);
+        if (had_128) rdna4::gemm_qkv_sage_prep_deepgemm_fp8<rdna4::RopeStyle::Interleaved, rdna4::QKQuantMode::INT8, 128>(u8_ptr(Xc), f32_ptr(sXc), u8_ptr(Wc), f32_ptr(sWc), qnp, knp, f32_ptr(cc), f32_ptr(sc), u8_mut_ptr(Q_q), f32_mut_ptr(sQ), u8_mut_ptr(K_q), f32_mut_ptr(sK), u8_mut_ptr(V_fp8), f32_mut_ptr(sV), M, N, K, q_cols, k_cols, 128, (float)eps, st, kv_prefix);
+        else         rdna4::gemm_qkv_sage_prep_deepgemm_fp8<rdna4::RopeStyle::Interleaved, rdna4::QKQuantMode::INT8, 0>  (u8_ptr(Xc), f32_ptr(sXc), u8_ptr(Wc), f32_ptr(sWc), qnp, knp, f32_ptr(cc), f32_ptr(sc), u8_mut_ptr(Q_q), f32_mut_ptr(sQ), u8_mut_ptr(K_q), f32_mut_ptr(sK), u8_mut_ptr(V_fp8), f32_mut_ptr(sV), M, N, K, q_cols, k_cols, 128, (float)eps, st, kv_prefix);
     } else {
-        if (had_128) rdna4::gemm_qkv_sage_prep_deepgemm_fp8<rdna4::RopeStyle::Interleaved, rdna4::QKQuantMode::FP8,  128>(u8_ptr(Xc), f32_ptr(sXc), u8_ptr(Wc), f32_ptr(sWc), qnp, knp, f32_ptr(cc), f32_ptr(sc), u8_mut_ptr(Q_q), f32_mut_ptr(sQ), u8_mut_ptr(K_q), f32_mut_ptr(sK), u8_mut_ptr(V_fp8), f32_mut_ptr(sV), M, N, K, q_cols, k_cols, 128, (float)eps, st);
-        else         rdna4::gemm_qkv_sage_prep_deepgemm_fp8<rdna4::RopeStyle::Interleaved, rdna4::QKQuantMode::FP8,  0>  (u8_ptr(Xc), f32_ptr(sXc), u8_ptr(Wc), f32_ptr(sWc), qnp, knp, f32_ptr(cc), f32_ptr(sc), u8_mut_ptr(Q_q), f32_mut_ptr(sQ), u8_mut_ptr(K_q), f32_mut_ptr(sK), u8_mut_ptr(V_fp8), f32_mut_ptr(sV), M, N, K, q_cols, k_cols, 128, (float)eps, st);
+        if (had_128) rdna4::gemm_qkv_sage_prep_deepgemm_fp8<rdna4::RopeStyle::Interleaved, rdna4::QKQuantMode::FP8,  128>(u8_ptr(Xc), f32_ptr(sXc), u8_ptr(Wc), f32_ptr(sWc), qnp, knp, f32_ptr(cc), f32_ptr(sc), u8_mut_ptr(Q_q), f32_mut_ptr(sQ), u8_mut_ptr(K_q), f32_mut_ptr(sK), u8_mut_ptr(V_fp8), f32_mut_ptr(sV), M, N, K, q_cols, k_cols, 128, (float)eps, st, kv_prefix);
+        else         rdna4::gemm_qkv_sage_prep_deepgemm_fp8<rdna4::RopeStyle::Interleaved, rdna4::QKQuantMode::FP8,  0>  (u8_ptr(Xc), f32_ptr(sXc), u8_ptr(Wc), f32_ptr(sWc), qnp, knp, f32_ptr(cc), f32_ptr(sc), u8_mut_ptr(Q_q), f32_mut_ptr(sQ), u8_mut_ptr(K_q), f32_mut_ptr(sK), u8_mut_ptr(V_fp8), f32_mut_ptr(sV), M, N, K, q_cols, k_cols, 128, (float)eps, st, kv_prefix);
     }
     return std::make_tuple(Q_q, sQ, K_q, sK, V_fp8, sV);
 }
@@ -632,7 +637,10 @@ PYBIND11_MODULE(_rdna4_ops, m) {
           py::arg("q_norm_w") = py::none(), py::arg("k_norm_w") = py::none(),
           py::arg("cos_table"), py::arg("sin_table"),
           py::arg("q_cols"), py::arg("k_cols"), py::arg("eps") = 1e-6,
-          py::arg("had_128") = true, py::arg("fp8_qk") = false);
+          py::arg("had_128") = true, py::arg("fp8_qk") = false,
+          py::arg("K_buf") = py::none(), py::arg("sK_buf") = py::none(),
+          py::arg("V_buf") = py::none(), py::arg("sV_buf") = py::none(),
+          py::arg("kv_prefix") = 0);
     m.def("sage_attention_prequant", &sage_attention_prequant_op,
           py::arg("Q_q"), py::arg("sQ"), py::arg("K_q"), py::arg("sK"),
           py::arg("V_fp8"), py::arg("sV"),
