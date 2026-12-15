@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Direct hipcc builder for _rdna4_ops PyTorch C++/HIP extension (gfx1200/gfx1201)."""
+import os
+import subprocess
+import sys
+import sysconfig
+import torch
+from torch.utils.cpp_extension import include_paths, library_paths
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC  = os.path.join(ROOT, "csrc", "rdna4_ops.hip")
+OUT  = os.path.join(ROOT, "python", "rdna4_kernels", f"_rdna4_ops{sysconfig.get_config_var('EXT_SUFFIX')}")
+ARCH = os.environ.get("RDNA4_GPU_TARGET", "gfx1200")
+
+def build():
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    incs = [os.path.join(ROOT, "include"), sysconfig.get_path("include")] + include_paths()
+    libs = library_paths()
+    abi  = int(torch._C._GLIBCXX_USE_CXX11_ABI)
+
+    cmd = [
+        "hipcc", "-shared", "-fPIC", "-O3", "-std=c++20",
+        f"--offload-arch={ARCH}",
+        "-D__HIP_PLATFORM_AMD__=1",
+        "-DUSE_ROCM=1",
+        f"-D_GLIBCXX_USE_CXX11_ABI={abi}",
+        "-DTORCH_EXTENSION_NAME=_rdna4_ops",
+        "-Rpass-analysis=kernel-resource-usage",
+    ]
+    for p in incs:
+        cmd.append(f"-I{p}")
+    cmd.append(SRC)
+    for p in libs:
+        cmd.append(f"-L{p}")
+        cmd.append(f"-Wl,-rpath,{p}")
+    cmd += ["-lc10", "-lc10_hip", "-ltorch", "-ltorch_cpu", "-ltorch_hip", "-ltorch_python", "-o", OUT]
+
+    print(f"Building {OUT} for {ARCH} (CXX11_ABI={abi})...")
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        print(r.stderr)
+        sys.exit(r.returncode)
+
+    spills = []
+    fn = None
+    total = 0
+    for line in (r.stderr + r.stdout).splitlines():
+        if "Function Name:" in line:
+            fn = line.split("Function Name:")[-1].strip()
+        elif "ScratchSize [bytes/lane]:" in line:
+            total += 1
+            sz = int(line.split("ScratchSize [bytes/lane]:")[-1].strip().split()[0])
+            if sz > 0:
+                spills.append((fn, sz))
+    print(f"Built {OUT}: {total} HIP kernels compiled, {len(spills)} VGPR spills!")
+    if spills:
+        for f, s in spills:
+            print(f"  WARNING SPILL: {f} -> {s} B/lane")
+
+if __name__ == "__main__":
+    build()

@@ -1,0 +1,66 @@
+"""rdna4_kernels — Zero-Spill HIP/ROCm Kernel Engine for AMD RDNA 4 (gfx1200 / gfx1201)."""
+from . import _rdna4_ops as _ops
+from .linear import (
+    RDNA4DeepGEMMLinear,
+    RDNA4NVFP4Linear,
+    quantize_model_deepgemm_fp8,
+    quantize_model_nvfp4,
+)
+from .vae import RDNA4GroupNorm, RDNA4SpatialRMSNorm, patch_vae_fp16_rdna4
+from .attention import rdna4_sdpa, SageAttentionSDPAContext
+from .qwen_image_21 import (
+    RDNA4DeepGEMMSwiGLU,
+    RDNA4QwenImage21AttnProcessor,
+    set_qwen_image_21_sage_attention,
+    optimize_qwen_image_21_transformer,
+    optimize_qwen_image_21_vae,
+)
+
+quantize_act_deepgemm_fp8    = _ops.quantize_act_deepgemm_fp8
+quantize_weight_deepgemm_fp8 = _ops.quantize_weight_deepgemm_fp8
+quantize_nvfp4               = _ops.quantize_nvfp4
+fwht_inplace                 = _ops.fwht_inplace
+swiglu_quant_deepgemm_fp8    = _ops.swiglu_quant_deepgemm_fp8
+gemm_bf16                    = _ops.gemm_bf16
+gemm_deepgemm_fp8            = _ops.gemm_deepgemm_fp8
+gemm_adaln_residual_deepgemm_fp8 = _ops.gemm_adaln_residual_deepgemm_fp8
+gemm_nvfp4                   = _ops.gemm_nvfp4
+flash_attention_bf16         = _ops.flash_attention_bf16
+sage_attention_bf16          = _ops.sage_attention_bf16
+qkv_sage_prep_deepgemm_fp8   = _ops.qkv_sage_prep_deepgemm_fp8
+sage_attention_prequant      = _ops.sage_attention_prequant
+vae_groupnorm_silu           = _ops.vae_groupnorm_silu
+vae_rmsnorm_silu             = _ops.vae_rmsnorm_silu
+
+__all__ = [
+    "_ops",
+    "quantize_act_deepgemm_fp8",
+    "quantize_weight_deepgemm_fp8",
+    "quantize_nvfp4",
+    "fwht_inplace",
+    "swiglu_quant_deepgemm_fp8",
+    "gemm_bf16",
+    "gemm_deepgemm_fp8",
+    "gemm_adaln_residual_deepgemm_fp8",
+    "gemm_nvfp4",
+    "flash_attention_bf16",
+    "sage_attention_bf16",
+    "qkv_sage_prep_deepgemm_fp8",
+    "sage_attention_prequant",
+    "vae_groupnorm_silu",
+    "vae_rmsnorm_silu",
+    "RDNA4DeepGEMMLinear",
+    "RDNA4NVFP4Linear",
+    "quantize_model_deepgemm_fp8",
+    "quantize_model_nvfp4",
+    "RDNA4GroupNorm",
+    "RDNA4SpatialRMSNorm",
+    "patch_vae_fp16_rdna4",
+    "rdna4_sdpa",
+    "SageAttentionSDPAContext",
+    "RDNA4DeepGEMMSwiGLU",
+    "RDNA4QwenImage21AttnProcessor",
+    "set_qwen_image_21_sage_attention",
+    "optimize_qwen_image_21_transformer",
+    "optimize_qwen_image_21_vae",
+]

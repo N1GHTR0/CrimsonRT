@@ -1,5 +1,11 @@
 build/
+.venv/
+__pycache__/
+*.pyc
+*.so
+*.egg-info/
 *.log
 *.o
 *.out
+*.png
 .DS_Store

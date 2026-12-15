@@ -357,4 +357,61 @@ inline void vae_groupnorm_silu_bf16(const uint16_t* X, const uint16_t* gamma, co
     }
 }
 
+namespace detail {
+
+// Fused Channel-First Spatial RMSNorm (+ Optional SiLU) for QwenImage21RMS_norm / WanRMS_norm!
+// Computes exact: Y[b, c, p] = Act( (X[b, c, p] / max(||X[b, :, p]||_2, eps)) * sqrt(C) * gamma[c] + bias[c] )
+// Thread mapping: 1 thread = 1 spatial pixel p -> 100% coalesced across all 32 lanes of Wave32,
+// L2-resident across Pass 1 & Pass 2 -> replaces 6 PyTorch FP32/FP16 passes with 1 zero-spill kernel!
+template <bool IS_FP16, bool FUSE_SILU>
+__global__ __launch_bounds__(256, 4)
+void vae_rmsnorm_silu_nchw_kernel(const uint16_t* __restrict__ X,
+                                  const uint16_t* __restrict__ gamma, // [C]
+                                  const uint16_t* __restrict__ bias,  // [C] optional
+                                  uint16_t*       __restrict__ Y,
+                                  int C, int HW, float eps) {
+    int p = blockIdx.x * 256 + threadIdx.x;
+    int b = blockIdx.y;
+    if (p >= HW) return;
+
+    const uint16_t* xb = X + (size_t)b * C * HW + p;
+    uint16_t*       yb = Y + (size_t)b * C * HW + p;
+
+    float sq = 0.0f;
+    for (int c = 0; c < C; c++) {
+        float v = load_half_f32<IS_FP16>(xb[(size_t)c * HW]);
+        sq = fmaf(v, v, sq);
+    }
+    float inv_norm = sqrtf((float)C) / fmaxf(sqrtf(sq), eps);
+
+    for (int c = 0; c < C; c++) {
+        float v = load_half_f32<IS_FP16>(xb[(size_t)c * HW]) * inv_norm;
+        float g = gamma ? load_half_f32<IS_FP16>(gamma[c]) : 1.0f;
+        float bt = bias ? load_half_f32<IS_FP16>(bias[c])  : 0.0f;
+        float y = fmaf(v, g, bt);
+        if constexpr (FUSE_SILU) y = y / (1.0f + __expf(-y));
+        yb[(size_t)c * HW] = store_f32_half<IS_FP16>(y);
+    }
+}
+
+} // namespace detail
+
+template <bool FUSE_SILU = true>
+inline void vae_rmsnorm_silu_fp16(const uint16_t* X, const uint16_t* gamma, const uint16_t* bias,
+                                  uint16_t* Y, int B, int C, int H, int W,
+                                  float eps = 1e-12f, hipStream_t stream = 0) {
+    int HW = H * W;
+    dim3 grid((HW + 255) / 256, B);
+    detail::vae_rmsnorm_silu_nchw_kernel<true, FUSE_SILU><<<grid, 256, 0, stream>>>(X, gamma, bias, Y, C, HW, eps);
+}
+
+template <bool FUSE_SILU = true>
+inline void vae_rmsnorm_silu_bf16(const uint16_t* X, const uint16_t* gamma, const uint16_t* bias,
+                                  uint16_t* Y, int B, int C, int H, int W,
+                                  float eps = 1e-12f, hipStream_t stream = 0) {
+    int HW = H * W;
+    dim3 grid((HW + 255) / 256, B);
+    detail::vae_rmsnorm_silu_nchw_kernel<false, FUSE_SILU><<<grid, 256, 0, stream>>>(X, gamma, bias, Y, C, HW, eps);
+}
+
 } // namespace rdna4
