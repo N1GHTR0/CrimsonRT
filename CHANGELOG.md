@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.2.0] — 2026-12-16
+
+First-image startup latency reduction, bit-exact determinism fix, and opt-in FP8 GPU text encoder on **AMD Radeon RX 9060 XT 16 GB (`gfx1200`)**.
+
+### Highlights
+- **Pre-quantized DiT safetensors save & direct load (`save_quantized_qwen_image_21_transformer` / `load_quantized_qwen_image_21_transformer`):**
+  - Eliminates online BF16→FP8 re-quantization on startup (`DiT+VAE load & setup`: `40.37 s → 18.10 s` cold NVMe / `5.59 s` OS-cached).
+  - Verified bit-for-bit identical (`396/396` tensors match; `ONLINE vs PREQUANT` final latent `torch.equal=True, max_abs=0.0`).
+- **Fixed LDS WAR race in `adaln_quant_{1x128_fp8,nvfp4_pertoken}` (`include/rdna4/quant_ops.hpp`, `dff066c`):**
+  - Separated `sRed[8]` reuse into distinct `sMean[8]`, `sVar[8]`, `sMax[8]` arrays (zero extra barriers, zero VGPR spills), eliminating rare cross-wave spikes (`max_abs=714`) and making repeated 8-step runs 100% bit-deterministic (`torch.equal=True, max_abs=0.0`).
+- **Diagnosed `encode_prompt` & added opt-in DeepGEMM FP8 GPU Text Encoder (`~9.54 GB` VRAM):**
+  - Running `encode_prompt` repeatedly on CPU proved `#1 = 39.8–42.4 s` is `~30 s` lazy mmap disk paging + `~8.4–10.4 s` pure CPU compute (`#2–#5`).
+  - Quantizing `Qwen3VLForConditionalGeneration` linears (342 layers, `had_size=0`) fits on GPU in `9.54 GB` resident / `9.67 GB` peak VRAM, encoding in `1.09–1.44 s` cold / `0.088–0.090 s` warm, cutting cold first-image wall-clock from `~94.6 s` → `50.95 s`.
+  - Kept strictly **opt-in** (`--fp8-text-encoder` / `--quantized-te`), as 5-prompt image quality vs BF16 CPU text encoder averages `24.49 dB PSNR / 0.9144 SSIM` (`min 20.00 dB`, `max 33.87 dB`).
+- **AOTriton BF16 baseline logged & README provenance audit:**
+  - Added `TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 python/bench_qwen_image_21.py --layers 8` directly to `benchmarks/results/rx9060xt_gfx1200_qwen21_e2e.txt` (`441.97 ms` 8L / `1767.9 ms/step` 32L est vs `224.44 ms` / `897.7 ms/step`, `1.97×`).
+  - Tagged all README numbers outside the two committed logs explicitly as `(separate measurement)`.
+
 ## [0.1.2] — 2026-12-16
 
 Clean-tree benchmark verification & documentation accuracy update on **AMD Radeon RX 9060 XT 16 GB (`gfx1200`)**.

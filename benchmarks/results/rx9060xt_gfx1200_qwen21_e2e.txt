@@ -1,40 +1,143 @@
 ====================================================================================================
   CrimsonRT Reproducible Qwen-Image-2.1-Turbo E2E Log (1024x1024, 8-step, DiT+Tiled BF16/L16b VAE)
-  Date:    2026-12-16 12:20:07 UTC
-  GPU:     AMD Radeon RX 9060 XT (gfx1200)
-  Commit:  5e1cf96 (clean)
-  PyTorch: 2.13.0+rocm7.1 HIP: 7.1.52802
+  Date:      2026-12-16 13:33:52 UTC
+  GPU:       AMD Radeon RX 9060 XT (gfx1200)
+  Commit:    441d6be (clean)
+  PyTorch:   2.13.0+rocm7.1 HIP: 7.1.52802
   Diffusers: 0.44.0.dev0
 ====================================================================================================
 
->>> [1/3] Clean process: python/run_qwen_image_21_turbo.py --mode deepgemm_fp8 --bench-warm --local-only
+>>> [1/7] AOTriton BF16 Baseline vs CrimsonRT (TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 python/bench_qwen_image_21.py --repo Qwen/Qwen-Image-2.1-Turbo --layers 8 --local-only)
 There are modules in AutoencoderKLQwenImage21 that should be kept in float32: []. Casting directly with `to()` can lead to inconsistent results; set `torch_dtype` in `from_pretrained()` instead to keep these modules in float32.
 There are modules in AutoencoderKLQwenImage21 that should be kept in float32: []. Casting directly with `to()` can lead to inconsistent results; set `torch_dtype` in `from_pretrained()` instead to keep these modules in float32.
-Running Qwen/Qwen-Image-2.1-Turbo (mode=deepgemm_fp8, vae=bfloat16, tiled=True) on AMD Radeon RX 9060 XT...
-CPU text_encoder load=1.07s | CPU encode_prompt=42.22s (tokens=46)
-DiT+VAE load & optimize=38.55s | Resident VRAM=7.83 GB | {'transformer': {'fused_swiglu': 32, 'quantized_linear': 35, 'sage_attn': 32}, 'vae_fused_norms': 62}
-  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:03<00:21,  3.09s/it] 38%|███▊      | 3/8 [00:03<00:04,  1.08it/s] 62%|██████▎   | 5/8 [00:03<00:01,  1.86it/s] 75%|███████▌  | 6/8 [00:04<00:00,  2.11it/s]100%|██████████| 8/8 [00:05<00:00,  1.93it/s]100%|██████████| 8/8 [00:05<00:00,  1.53it/s]
-  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:00<00:01,  4.09it/s] 25%|██▌       | 2/8 [00:00<00:01,  3.52it/s] 50%|█████     | 4/8 [00:00<00:00,  4.72it/s] 62%|██████▎   | 5/8 [00:01<00:00,  4.11it/s] 88%|████████▊ | 7/8 [00:01<00:00,  3.44it/s]100%|██████████| 8/8 [00:01<00:00,  4.21it/s]
-Saved /tmp/crimsonrt_e2e_fp8.png (1024x1024, 8 steps, mode=deepgemm_fp8) | GPU DiT+VAE (cold)=12.72s | Resident VRAM=7.83 GB | Peak VRAM=13.02 GB | GPU DiT+VAE (warm)=9.32s (Peak VRAM=13.02 GB)
+[W1216 16:35:14.487634535 HIPCachingAllocator.cpp:3934] memory allocation failed with OOM on device 0 while trying to allocate 10871635968 bytes (free: 3462397952, total: 17095983104).
+[W1216 16:35:16.272879894 HIPCachingAllocator.cpp:3934] memory allocation failed with OOM on device 0 while trying to allocate 10871635968 bytes (free: 6182404096, total: 17095983104).
+There are modules in AutoencoderKLQwenImage21 that should be kept in float32: []. Casting directly with `to()` can lead to inconsistent results; set `torch_dtype` in `from_pretrained()` instead to keep these modules in float32.
+There are modules in AutoencoderKLQwenImage21 that should be kept in float32: []. Casting directly with `to()` can lead to inconsistent results; set `torch_dtype` in `from_pretrained()` instead to keep these modules in float32.
+There are modules in QwenImage21Transformer2DModel that should be kept in float32: []. Casting directly with `to()` can lead to inconsistent results; set `torch_dtype` in `from_pretrained()` instead to keep these modules in float32.
+There are modules in QwenImage21Transformer2DModel that should be kept in float32: []. Casting directly with `to()` can lead to inconsistent results; set `torch_dtype` in `from_pretrained()` instead to keep these modules in float32.
+================================================================================================
+  Qwen-Image 2.1 E2E RDNA 4 Engine Benchmark — AMD Radeon RX 9060 XT
+  TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1
+================================================================================================
 
->>> [2/3] Clean process: python/run_qwen_image_21_turbo.py --mode nvfp4 --bench-warm --local-only
-There are modules in AutoencoderKLQwenImage21 that should be kept in float32: []. Casting directly with `to()` can lead to inconsistent results; set `torch_dtype` in `from_pretrained()` instead to keep these modules in float32.
-There are modules in AutoencoderKLQwenImage21 that should be kept in float32: []. Casting directly with `to()` can lead to inconsistent results; set `torch_dtype` in `from_pretrained()` instead to keep these modules in float32.
-Running Qwen/Qwen-Image-2.1-Turbo (mode=nvfp4, vae=bfloat16, tiled=True) on AMD Radeon RX 9060 XT...
-CPU text_encoder load=1.04s | CPU encode_prompt=44.03s (tokens=46)
-DiT+VAE load & optimize=42.55s | Resident VRAM=4.74 GB | {'transformer': {'fused_swiglu': 32, 'quantized_linear': 35, 'sage_attn': 32}, 'vae_fused_norms': 62}
-  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:06<00:48,  6.99s/it] 25%|██▌       | 2/8 [00:07<00:19,  3.32s/it] 38%|███▊      | 3/8 [00:09<00:12,  2.47s/it] 50%|█████     | 4/8 [00:10<00:08,  2.13s/it] 62%|██████▎   | 5/8 [00:11<00:05,  1.74s/it] 75%|███████▌  | 6/8 [00:13<00:03,  1.70s/it] 88%|████████▊ | 7/8 [00:15<00:01,  1.68s/it]100%|██████████| 8/8 [00:16<00:00,  1.66s/it]100%|██████████| 8/8 [00:16<00:00,  2.09s/it]
-  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:00<00:01,  3.55it/s] 25%|██▌       | 2/8 [00:01<00:04,  1.29it/s] 38%|███▊      | 3/8 [00:02<00:05,  1.12s/it] 50%|█████     | 4/8 [00:04<00:04,  1.11s/it] 62%|██████▎   | 5/8 [00:05<00:03,  1.29s/it] 75%|███████▌  | 6/8 [00:07<00:02,  1.40s/it] 88%|████████▊ | 7/8 [00:08<00:01,  1.29s/it]100%|██████████| 8/8 [00:09<00:00,  1.40s/it]100%|██████████| 8/8 [00:09<00:00,  1.24s/it]
-Saved /tmp/crimsonrt_e2e_nvfp4.png (1024x1024, 8 steps, mode=nvfp4) | GPU DiT+VAE (cold)=20.92s | Resident VRAM=4.74 GB | Peak VRAM=9.87 GB | GPU DiT+VAE (warm)=13.69s (Peak VRAM=9.87 GB)
+================================================================================================
+  1. QWEN-IMAGE 2.1 VAE DECODE (512x512 image -> latent 32x32)
+================================================================================================
+  PyTorch FP32 VAE (baseline)           : 5013.04 ms (1.00x)
+  PyTorch BF16 VAE                      :  263.49 ms (19.03x) | SQNR vs FP32 = 34.29 dB
+  PyTorch FP16 VAE (unpatched)          :  259.88 ms (19.29x) | SQNR = 42.34 dB
+  RDNA4   FP16 VAE + L16b (62 norms)    :  207.19 ms (24.19x vs FP32, 1.25x vs FP16) | SQNR vs FP32=42.45 dB (vs FP16=51.87 dB)
 
->>> [3/3] Clean process: RDNA4AdaLNCache vs Uncached PSNR/SSIM (8-step Turbo, warm tiled BF16+L16b VAE)
+================================================================================================
+  1. QWEN-IMAGE 2.1 VAE DECODE (1024x1024 image -> latent 64x64)
+================================================================================================
+  PyTorch FP32 VAE (baseline)           :   OOM (>16 GB VRAM!)
+  PyTorch BF16 VAE                      : 1125.84 ms (fits!)
+  PyTorch FP16 VAE (unpatched)          : 1117.64 ms (1.01x vs BF16) | SQNR = 34.65 dB
+  RDNA4   FP16 VAE + L16b (62 norms)    :  878.23 ms (1.28x vs BF16, 1.27x vs FP16) | SQNR vs FP16=51.64 dB
+
+================================================================================================
+  2. QWEN-IMAGE 2.1 DiT TRANSFORMER (8 layers, 1024x1024 -> 4096 img tokens)
+================================================================================================
+  [BF16 Baseline]    VRAM= 3.84 GB | 8L step= 441.97 ms (32L est= 1767.9 ms/step)
+  [BF16 + L12 Sage]  VRAM= 3.84 GB | 8L step= 450.04 ms ( 0.98x) | Cos=1.00000 | sage_blocks=8 (32L est=1800.2 ms/step)
+  [RDNA4 DeepFP8+L13+L12+MLP] VRAM= 2.02 GB (1.90x less!) | 8L step= 224.44 ms ( 1.97x vs BF16, 2.01x vs BF16+Sage) | Cos=0.99999 | {'fused_swiglu': 8, 'quantized_linear': 11, 'sage_attn': 8}
+    -> Full 32-layer projected:  897.7 ms/step (40 steps = 35.91s vs 70.72s BF16!)
+  [RDNA4 NVFP4+L12]  VRAM= 1.23 GB (3.13x less!) | 8L step= 372.18 ms ( 1.19x vs BF16) | Cos=0.99997 | {'fused_swiglu': 8, 'quantized_linear': 11, 'sage_attn': 8}
+================================================================================================
+
+>>> [2/7] BEFORE (Clean process): CPU BF16 text_encoder + online BF16->FP8 DiT + tiled BF16/L16b VAE
 There are modules in AutoencoderKLQwenImage21 that should be kept in float32: []. Casting directly with `to()` can lead to inconsistent results; set `torch_dtype` in `from_pretrained()` instead to keep these modules in float32.
 There are modules in AutoencoderKLQwenImage21 that should be kept in float32: []. Casting directly with `to()` can lead to inconsistent results; set `torch_dtype` in `from_pretrained()` instead to keep these modules in float32.
-CPU text_encoder load=1.04s | CPU encode_prompt=41.59s (tokens=46)
-  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:03<00:23,  3.41s/it] 38%|███▊      | 3/8 [00:03<00:05,  1.01s/it] 62%|██████▎   | 5/8 [00:04<00:01,  1.73it/s] 75%|███████▌  | 6/8 [00:04<00:01,  1.98it/s]100%|██████████| 8/8 [00:05<00:00,  1.86it/s]100%|██████████| 8/8 [00:05<00:00,  1.44it/s]
-  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:00<00:01,  4.11it/s] 25%|██▌       | 2/8 [00:00<00:01,  3.52it/s] 50%|█████     | 4/8 [00:00<00:00,  4.70it/s] 62%|██████▎   | 5/8 [00:01<00:00,  4.09it/s] 88%|████████▊ | 7/8 [00:01<00:00,  3.42it/s]100%|██████████| 8/8 [00:01<00:00,  4.19it/s]
-[Uncached 8-step Turbo]          DiT+VAE (warm) = 9.36s (1.00x)
-  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:00<00:01,  4.10it/s] 25%|██▌       | 2/8 [00:00<00:01,  3.49it/s] 38%|███▊      | 3/8 [00:02<00:04,  1.04it/s] 62%|██████▎   | 5/8 [00:03<00:02,  1.47it/s] 88%|████████▊ | 7/8 [00:04<00:00,  1.71it/s]100%|██████████| 8/8 [00:04<00:00,  1.91it/s]
+Running Qwen/Qwen-Image-2.1-Turbo (te=cpu_bf16, dit=deepgemm_fp8_online, vae=bfloat16, tiled=True) on AMD Radeon RX 9060 XT...
+CPU text_encoder load=0.90s | CPU encode_prompt=24.18s (tokens=46)
+DiT+VAE load & setup=40.37s | Resident VRAM=7.83 GB | {'transformer': {'fused_swiglu': 32, 'quantized_linear': 35, 'sage_attn': 32}, 'vae_fused_norms': 62}
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:03<00:21,  3.03s/it] 25%|██▌       | 2/8 [00:03<00:08,  1.42s/it] 50%|█████     | 4/8 [00:03<00:02,  1.57it/s] 62%|██████▎   | 5/8 [00:03<00:01,  1.86it/s] 88%|████████▊ | 7/8 [00:04<00:00,  2.24it/s]100%|██████████| 8/8 [00:04<00:00,  1.71it/s]
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:00<00:01,  4.05it/s] 25%|██▌       | 2/8 [00:00<00:01,  3.50it/s] 50%|█████     | 4/8 [00:00<00:00,  4.69it/s] 62%|██████▎   | 5/8 [00:01<00:00,  4.10it/s] 88%|████████▊ | 7/8 [00:01<00:00,  3.42it/s]100%|██████████| 8/8 [00:01<00:00,  4.18it/s]
+Saved /tmp/crimsonrt_e2e_before.png (1024x1024, 8 steps, mode=deepgemm_fp8) | First-image TOTAL=78.53s | GPU DiT+VAE (cold)=12.78s | Resident VRAM=7.83 GB | Peak VRAM=13.02 GB | GPU DiT+VAE (warm)=9.35s (Peak VRAM=13.02 GB)
+
+>>> [3/7] AFTER Step 1 (Clean process): CPU BF16 text_encoder + pre-quantized FP8 DiT safetensors
+There are modules in AutoencoderKLQwenImage21 that should be kept in float32: []. Casting directly with `to()` can lead to inconsistent results; set `torch_dtype` in `from_pretrained()` instead to keep these modules in float32.
+There are modules in AutoencoderKLQwenImage21 that should be kept in float32: []. Casting directly with `to()` can lead to inconsistent results; set `torch_dtype` in `from_pretrained()` instead to keep these modules in float32.
+Running Qwen/Qwen-Image-2.1-Turbo (te=cpu_bf16, dit=deepgemm_fp8_prequant, vae=bfloat16, tiled=True) on AMD Radeon RX 9060 XT...
+CPU text_encoder load=1.01s | CPU encode_prompt=41.51s (tokens=46)
+DiT+VAE load & setup=18.10s | Resident VRAM=7.83 GB | {'transformer': 'prequantized_safetensors', 'vae_fused_norms': 62}
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:03<00:21,  3.09s/it] 25%|██▌       | 2/8 [00:03<00:08,  1.45s/it] 50%|█████     | 4/8 [00:03<00:02,  1.55it/s] 62%|██████▎   | 5/8 [00:04<00:01,  1.84it/s] 88%|████████▊ | 7/8 [00:04<00:00,  2.22it/s]100%|██████████| 8/8 [00:04<00:00,  1.69it/s]
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:00<00:01,  4.05it/s] 25%|██▌       | 2/8 [00:00<00:01,  3.49it/s] 50%|█████     | 4/8 [00:00<00:00,  4.68it/s] 62%|██████▎   | 5/8 [00:01<00:00,  4.09it/s] 88%|████████▊ | 7/8 [00:01<00:00,  3.42it/s]100%|██████████| 8/8 [00:01<00:00,  4.18it/s]
+Saved /tmp/crimsonrt_e2e_after_dit.png (1024x1024, 8 steps, mode=deepgemm_fp8) | First-image TOTAL=73.79s | GPU DiT+VAE (cold)=12.89s | Resident VRAM=7.83 GB | Peak VRAM=13.02 GB | GPU DiT+VAE (warm)=9.35s (Peak VRAM=13.02 GB)
+[VERIFY BEFORE vs AFTER-DiT IMAGE] exact_equal=False | max_pixel_diff=202 | mean_abs_diff=1.381824
+
+>>> [4/7] AFTER Step 2 (Clean process): Pre-quantized FP8 GPU text_encoder + pre-quantized FP8 DiT safetensors
+There are modules in AutoencoderKLQwenImage21 that should be kept in float32: []. Casting directly with `to()` can lead to inconsistent results; set `torch_dtype` in `from_pretrained()` instead to keep these modules in float32.
+There are modules in AutoencoderKLQwenImage21 that should be kept in float32: []. Casting directly with `to()` can lead to inconsistent results; set `torch_dtype` in `from_pretrained()` instead to keep these modules in float32.
+Running Qwen/Qwen-Image-2.1-Turbo (te=gpu_fp8_prequant, dit=deepgemm_fp8_prequant, vae=bfloat16, tiled=True) on AMD Radeon RX 9060 XT...
+GPU FP8 text_encoder load=23.20s (VRAM=9.54 GB) | GPU encode_prompt=1.093s (tokens=46)
+DiT+VAE load & setup=15.29s | Resident VRAM=7.91 GB | {'transformer': 'prequantized_safetensors', 'vae_fused_norms': 62}
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:01<00:11,  1.70s/it] 25%|██▌       | 2/8 [00:02<00:05,  1.14it/s] 50%|█████     | 4/8 [00:02<00:01,  2.31it/s] 62%|██████▎   | 5/8 [00:02<00:01,  2.53it/s] 88%|████████▊ | 7/8 [00:03<00:00,  2.71it/s]100%|██████████| 8/8 [00:03<00:00,  2.40it/s]
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:00<00:01,  4.08it/s] 25%|██▌       | 2/8 [00:00<00:01,  3.52it/s] 50%|█████     | 4/8 [00:00<00:00,  4.72it/s] 62%|██████▎   | 5/8 [00:01<00:00,  4.12it/s] 88%|████████▊ | 7/8 [00:01<00:00,  3.45it/s]100%|██████████| 8/8 [00:01<00:00,  4.22it/s]
+Saved /tmp/crimsonrt_e2e_after_both.png (1024x1024, 8 steps, mode=deepgemm_fp8) | First-image TOTAL=50.95s | GPU DiT+VAE (cold)=11.20s | Resident VRAM=7.91 GB | Peak VRAM=13.02 GB | GPU DiT+VAE (warm)=9.23s (Peak VRAM=13.02 GB)
+
+>>> [5/7] Low-VRAM NVFP4 (Clean process): CPU BF16 text_encoder + online NVFP4 DiT + tiled BF16/L16b VAE
+There are modules in AutoencoderKLQwenImage21 that should be kept in float32: []. Casting directly with `to()` can lead to inconsistent results; set `torch_dtype` in `from_pretrained()` instead to keep these modules in float32.
+There are modules in AutoencoderKLQwenImage21 that should be kept in float32: []. Casting directly with `to()` can lead to inconsistent results; set `torch_dtype` in `from_pretrained()` instead to keep these modules in float32.
+Running Qwen/Qwen-Image-2.1-Turbo (te=cpu_bf16, dit=nvfp4_online, vae=bfloat16, tiled=True) on AMD Radeon RX 9060 XT...
+CPU text_encoder load=1.05s | CPU encode_prompt=41.72s (tokens=46)
+DiT+VAE load & setup=40.53s | Resident VRAM=4.74 GB | {'transformer': {'fused_swiglu': 32, 'quantized_linear': 35, 'sage_attn': 32}, 'vae_fused_norms': 62}
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:05<00:38,  5.52s/it] 25%|██▌       | 2/8 [00:06<00:17,  2.92s/it] 38%|███▊      | 3/8 [00:08<00:11,  2.28s/it] 50%|█████     | 4/8 [00:09<00:07,  1.82s/it] 62%|██████▎   | 5/8 [00:10<00:05,  1.74s/it] 75%|███████▌  | 6/8 [00:12<00:03,  1.70s/it] 88%|████████▊ | 7/8 [00:13<00:01,  1.49s/it]100%|██████████| 8/8 [00:15<00:00,  1.53s/it]100%|██████████| 8/8 [00:15<00:00,  1.89s/it]
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:00<00:01,  3.53it/s] 25%|██▌       | 2/8 [00:01<00:04,  1.29it/s] 38%|███▊      | 3/8 [00:02<00:05,  1.12s/it] 50%|█████     | 4/8 [00:04<00:04,  1.11s/it] 62%|██████▎   | 5/8 [00:05<00:03,  1.30s/it] 75%|███████▌  | 6/8 [00:07<00:02,  1.41s/it] 88%|████████▊ | 7/8 [00:08<00:01,  1.30s/it]100%|██████████| 8/8 [00:09<00:00,  1.40s/it]100%|██████████| 8/8 [00:09<00:00,  1.25s/it]
+Saved /tmp/crimsonrt_e2e_nvfp4.png (1024x1024, 8 steps, mode=nvfp4) | First-image TOTAL=103.18s | GPU DiT+VAE (cold)=19.59s | Resident VRAM=4.74 GB | Peak VRAM=9.87 GB | GPU DiT+VAE (warm)=13.72s (Peak VRAM=9.87 GB)
+
+>>> [6/7] 5-Prompt CPU Cold vs RAM-Hot & FP8 GPU Text Encoder Embedding + 1024x1024 Image PSNR/SSIM
+There are modules in AutoencoderKLQwenImage21 that should be kept in float32: []. Casting directly with `to()` can lead to inconsistent results; set `torch_dtype` in `from_pretrained()` instead to keep these modules in float32.
+There are modules in AutoencoderKLQwenImage21 that should be kept in float32: []. Casting directly with `to()` can lead to inconsistent results; set `torch_dtype` in `from_pretrained()` instead to keep these modules in float32.
+====================================================================================================
+  [1/3] BF16 CPU Text Encoder Reference (5 Prompts)
+====================================================================================================
+BF16 CPU text_encoder load = 0.98s
+  Prompt 1 (CPU BF16):  42.05s | shape=(1, 46, 4096)
+  Prompt 2 (CPU BF16):   8.56s | shape=(1, 34, 4096)
+  Prompt 3 (CPU BF16):   8.91s | shape=(1, 37, 4096)
+  Prompt 4 (CPU BF16):   8.35s | shape=(1, 34, 4096)
+  Prompt 5 (CPU BF16):   8.73s | shape=(1, 36, 4096)
+
+====================================================================================================
+  [2/3] DeepGEMM FP8 GPU Text Encoder (Quantize / Save / Direct Load / 5-Prompt Encode)
+====================================================================================================
+  Prompt 1 (GPU FP8):   1.436s | Embed Cos=0.995694 | SQNR=20.67 dB | relL2=0.0926 | max_abs=117.0000
+  Prompt 2 (GPU FP8):   0.090s | Embed Cos=0.994572 | SQNR=19.66 dB | relL2=0.1040 | max_abs=117.0000
+  Prompt 3 (GPU FP8):   0.090s | Embed Cos=0.994835 | SQNR=19.87 dB | relL2=0.1015 | max_abs=117.0000
+  Prompt 4 (GPU FP8):   0.087s | Embed Cos=0.994679 | SQNR=19.74 dB | relL2=0.1030 | max_abs=117.0000
+  Prompt 5 (GPU FP8):   0.089s | Embed Cos=0.993793 | SQNR=19.06 dB | relL2=0.1115 | max_abs=117.0000
+FP8 GPU text_encoder direct load=26.43s | Resident VRAM=9.54 GB | Peak VRAM=9.67 GB
+
+====================================================================================================
+  [3/3] 1024x1024 Image Quality: FP8 GPU Text Encoder vs BF16 CPU Text Encoder (5 Prompts)
+====================================================================================================
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:01<00:12,  1.76s/it] 25%|██▌       | 2/8 [00:02<00:05,  1.11it/s] 38%|███▊      | 3/8 [00:02<00:03,  1.56it/s] 62%|██████▎   | 5/8 [00:02<00:01,  2.67it/s] 88%|████████▊ | 7/8 [00:03<00:00,  3.50it/s]100%|██████████| 8/8 [00:04<00:00,  1.89it/s]100%|██████████| 8/8 [00:04<00:00,  1.83it/s]
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:00<00:01,  4.10it/s] 25%|██▌       | 2/8 [00:00<00:01,  3.51it/s] 50%|█████     | 4/8 [00:00<00:00,  4.70it/s] 62%|██████▎   | 5/8 [00:01<00:00,  4.10it/s] 88%|████████▊ | 7/8 [00:01<00:00,  3.43it/s]100%|██████████| 8/8 [00:01<00:00,  4.19it/s]
+  Prompt 1: PSNR=31.90 dB | SSIM=0.97773
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:00<00:01,  3.97it/s] 25%|██▌       | 2/8 [00:00<00:01,  3.47it/s] 50%|█████     | 4/8 [00:00<00:00,  4.68it/s] 62%|██████▎   | 5/8 [00:01<00:00,  4.09it/s] 88%|████████▊ | 7/8 [00:01<00:00,  3.42it/s]100%|██████████| 8/8 [00:01<00:00,  4.18it/s]
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:00<00:01,  4.11it/s] 25%|██▌       | 2/8 [00:00<00:01,  3.51it/s] 50%|█████     | 4/8 [00:00<00:00,  4.70it/s] 62%|██████▎   | 5/8 [00:01<00:00,  4.08it/s] 88%|████████▊ | 7/8 [00:01<00:00,  3.41it/s]100%|██████████| 8/8 [00:01<00:00,  4.18it/s]
+  Prompt 2: PSNR=24.86 dB | SSIM=0.91965
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:00<00:01,  4.06it/s] 25%|██▌       | 2/8 [00:00<00:01,  3.50it/s] 50%|█████     | 4/8 [00:00<00:00,  4.71it/s] 62%|██████▎   | 5/8 [00:01<00:00,  4.11it/s] 88%|████████▊ | 7/8 [00:01<00:00,  3.41it/s]100%|██████████| 8/8 [00:01<00:00,  4.18it/s]
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:00<00:01,  4.11it/s] 25%|██▌       | 2/8 [00:00<00:01,  3.51it/s] 50%|█████     | 4/8 [00:00<00:00,  4.71it/s] 62%|██████▎   | 5/8 [00:01<00:00,  4.11it/s] 88%|████████▊ | 7/8 [00:01<00:00,  3.42it/s]100%|██████████| 8/8 [00:01<00:00,  4.19it/s]
+  Prompt 3: PSNR=23.21 dB | SSIM=0.90314
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:00<00:01,  4.04it/s] 25%|██▌       | 2/8 [00:00<00:01,  3.50it/s] 50%|█████     | 4/8 [00:00<00:00,  4.71it/s] 62%|██████▎   | 5/8 [00:01<00:00,  4.12it/s] 88%|████████▊ | 7/8 [00:01<00:00,  3.43it/s]100%|██████████| 8/8 [00:01<00:00,  4.20it/s]
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:00<00:01,  4.14it/s] 25%|██▌       | 2/8 [00:00<00:01,  3.54it/s] 50%|█████     | 4/8 [00:00<00:00,  4.74it/s] 62%|██████▎   | 5/8 [00:01<00:00,  4.13it/s] 88%|████████▊ | 7/8 [00:01<00:00,  3.43it/s]100%|██████████| 8/8 [00:01<00:00,  4.21it/s]
+  Prompt 4: PSNR=20.52 dB | SSIM=0.91858
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:00<00:01,  4.09it/s] 25%|██▌       | 2/8 [00:00<00:01,  3.52it/s] 50%|█████     | 4/8 [00:00<00:00,  4.73it/s] 62%|██████▎   | 5/8 [00:01<00:00,  4.13it/s] 88%|████████▊ | 7/8 [00:01<00:00,  3.43it/s]100%|██████████| 8/8 [00:01<00:00,  4.20it/s]
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:00<00:01,  4.16it/s] 25%|██▌       | 2/8 [00:00<00:01,  3.54it/s] 50%|█████     | 4/8 [00:00<00:00,  4.74it/s] 62%|██████▎   | 5/8 [00:01<00:00,  4.14it/s] 88%|████████▊ | 7/8 [00:01<00:00,  3.43it/s]100%|██████████| 8/8 [00:01<00:00,  4.21it/s]
+  Prompt 5: PSNR=20.03 dB | SSIM=0.84929
+  MEAN (5 prompts): PSNR=24.11 dB (min=20.03, max=31.90) | SSIM=0.91368 (min=0.84929, max=0.97773)
+
+>>> [7/7] RDNA4AdaLNCache vs Uncached PSNR/SSIM (8-step Turbo, warm tiled BF16+L16b VAE, pre-quantized DiT)
+There are modules in AutoencoderKLQwenImage21 that should be kept in float32: []. Casting directly with `to()` can lead to inconsistent results; set `torch_dtype` in `from_pretrained()` instead to keep these modules in float32.
+There are modules in AutoencoderKLQwenImage21 that should be kept in float32: []. Casting directly with `to()` can lead to inconsistent results; set `torch_dtype` in `from_pretrained()` instead to keep these modules in float32.
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:03<00:21,  3.05s/it] 25%|██▌       | 2/8 [00:03<00:08,  1.43s/it] 38%|███▊      | 3/8 [00:03<00:04,  1.08it/s] 62%|██████▎   | 5/8 [00:04<00:01,  2.00it/s] 88%|████████▊ | 7/8 [00:04<00:00,  2.82it/s]100%|██████████| 8/8 [00:05<00:00,  1.72it/s]100%|██████████| 8/8 [00:05<00:00,  1.41it/s]
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:00<00:01,  4.11it/s] 25%|██▌       | 2/8 [00:00<00:01,  3.52it/s] 50%|█████     | 4/8 [00:00<00:00,  4.71it/s] 62%|██████▎   | 5/8 [00:01<00:00,  4.11it/s] 88%|████████▊ | 7/8 [00:01<00:00,  3.43it/s]100%|██████████| 8/8 [00:01<00:00,  4.20it/s]
+[Uncached 8-step Turbo]          DiT+VAE (warm) = 9.34s (1.00x)
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:00<00:01,  4.11it/s] 25%|██▌       | 2/8 [00:00<00:01,  3.50it/s] 38%|███▊      | 3/8 [00:02<00:04,  1.04it/s] 62%|██████▎   | 5/8 [00:03<00:02,  1.47it/s] 88%|████████▊ | 7/8 [00:04<00:00,  1.72it/s]100%|██████████| 8/8 [00:04<00:00,  1.91it/s]
 [AdaLNCache th=0.12 8-step Turbo] DiT+VAE (warm) = 7.65s (1.22x vs uncached) | hits=2/7 (28.6%) | vs Uncached: PSNR=26.30 dB | SSIM=0.94330
-  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:00<00:01,  4.04it/s] 25%|██▌       | 2/8 [00:00<00:01,  3.47it/s] 38%|███▊      | 3/8 [00:02<00:04,  1.04it/s] 75%|███████▌  | 6/8 [00:03<00:01,  1.86it/s]100%|██████████| 8/8 [00:03<00:00,  2.40it/s]
-[AdaLNCache th=0.30 8-step Turbo] DiT+VAE (warm) = 6.79s (1.38x vs uncached) | hits=3/7 (42.9%) | vs Uncached: PSNR=22.50 dB | SSIM=0.88248
+  0%|          | 0/8 [00:00<?, ?it/s] 12%|█▎        | 1/8 [00:00<00:01,  4.04it/s] 25%|██▌       | 2/8 [00:00<00:01,  3.48it/s] 38%|███▊      | 3/8 [00:02<00:04,  1.04it/s] 75%|███████▌  | 6/8 [00:03<00:01,  1.87it/s]100%|██████████| 8/8 [00:03<00:00,  2.41it/s]
+[AdaLNCache th=0.30 8-step Turbo] DiT+VAE (warm) = 6.78s (1.38x vs uncached) | hits=3/7 (42.9%) | vs Uncached: PSNR=22.50 dB | SSIM=0.88248
