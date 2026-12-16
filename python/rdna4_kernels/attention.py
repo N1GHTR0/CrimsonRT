@@ -34,17 +34,24 @@ def rdna4_sdpa(
         and query.size(-1) == 128
         and query.size(2) >= min_seq_len
         and key.size(2) >= min_seq_len
-        and query.dtype == torch.bfloat16
-        and key.dtype == torch.bfloat16
-        and value.dtype == torch.bfloat16
+        and query.dtype in (torch.bfloat16, torch.float16)
+        and key.dtype == query.dtype
+        and value.dtype == query.dtype
+        and (query.size(1) % key.size(1) == 0)
     ):
+        orig_dtype = query.dtype
+        q_bf16 = query if orig_dtype == torch.bfloat16 else query.to(torch.bfloat16)
+        k_bf16 = key if orig_dtype == torch.bfloat16 else key.to(torch.bfloat16)
+        v_bf16 = value if orig_dtype == torch.bfloat16 else value.to(torch.bfloat16)
         sm_scale = 0.0 if scale is None else float(scale)
         if use_sage:
-            return _ops.sage_attention_bf16(
-                query, key, value, is_causal, sm_scale,
+            out = _ops.sage_attention_bf16(
+                q_bf16, k_bf16, v_bf16, is_causal, sm_scale,
                 k_smooth, had_128, v_per_block, fp8_qk
             )
-        return _ops.flash_attention_bf16(query, key, value, is_causal, sm_scale)
+        else:
+            out = _ops.flash_attention_bf16(q_bf16, k_bf16, v_bf16, is_causal, sm_scale)
+        return out if orig_dtype == torch.bfloat16 else out.to(orig_dtype)
 
     return F.scaled_dot_product_attention(
         query, key, value, attn_mask=attn_mask, dropout_p=dropout_p,
@@ -79,18 +86,24 @@ class SageAttentionSDPAContext:
                 and query.size(-1) == 128
                 and query.size(2) >= kw["min_seq_len"]
                 and key.size(2) >= kw["min_seq_len"]
-                and query.dtype == torch.bfloat16
-                and key.dtype == torch.bfloat16
-                and value.dtype == torch.bfloat16
+                and query.dtype in (torch.bfloat16, torch.float16)
+                and key.dtype == query.dtype
+                and value.dtype == query.dtype
                 and (query.size(1) % key.size(1) == 0)
             ):
+                orig_dtype = query.dtype
+                q_bf16 = query if orig_dtype == torch.bfloat16 else query.to(torch.bfloat16)
+                k_bf16 = key if orig_dtype == torch.bfloat16 else key.to(torch.bfloat16)
+                v_bf16 = value if orig_dtype == torch.bfloat16 else value.to(torch.bfloat16)
                 sm_scale = 0.0 if scale is None else float(scale)
                 if kw["use_sage"]:
-                    return _ops.sage_attention_bf16(
-                        query, key, value, is_causal, sm_scale,
+                    out = _ops.sage_attention_bf16(
+                        q_bf16, k_bf16, v_bf16, is_causal, sm_scale,
                         kw["k_smooth"], kw["had_128"], kw["v_per_block"], kw["fp8_qk"]
                     )
-                return _ops.flash_attention_bf16(query, key, value, is_causal, sm_scale)
+                else:
+                    out = _ops.flash_attention_bf16(q_bf16, k_bf16, v_bf16, is_causal, sm_scale)
+                return out if orig_dtype == torch.bfloat16 else out.to(orig_dtype)
             return orig(query, key, value, attn_mask=attn_mask, dropout_p=dropout_p,
                         is_causal=is_causal, scale=scale, **extra)
 

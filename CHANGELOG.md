@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.1.1] — 2026-12-16
+
+Reproducibility, accuracy, and documentation audit release on **AMD Radeon RX 9060 XT 16 GB (`gfx1200`)**.
+
+### Fixes & Improvements
+- **Fixed `examples/01_qwen_image_21_turbo.py` and README snippet for 16 GB VRAM:** Encodes prompts on CPU first and frees the ~17.5 GB Qwen2.5-VL `text_encoder` before moving only the quantized DiT + tiled `BF16 + L16b` VAE onto the GPU (avoiding both 16 GB OOM and `AutoencoderKLQwenImage21` FP16 overflow on high-contrast prompts). Verified in clean fresh processes for both `deepgemm_fp8` (`7.83 GB` resident / `13.01 GB` peak VRAM) and `nvfp4` (`4.74 GB` resident / `9.86 GB` peak VRAM).
+- **Removed unverified claims & added measured metrics:**
+  - Removed the `"Fits 8 GB GPUs"` claim for NVFP4; replaced with the measured `4.74 GB` resident / `9.86 GB` peak VRAM at `1024×1024`.
+  - Clarified that `8.58 s` is GPU DiT + untiled FP16/L16b VAE **excluding CPU prompt encode** (`~41–42 s` on CPU).
+  - Replaced the unmeasured 40-step Base `RDNA4AdaLNCache` projection with real-weight `Qwen/Qwen-Image-2.1-Turbo` measurements vs uncached output (`9.35 s → 7.65 s`, `1.22×`, `23.97 dB PSNR / 0.9303 SSIM` at `th=0.12`; `6.78 s`, `1.38×`, `22.99 dB / 0.8873 SSIM` at `th=0.30`).
+- **Settled-clock FA2 vs SageAttention-2++ benchmark (`benchmarks/bench_sage_attention.cpp` & `bench_advanced_fusions.cpp`):**
+  - Added `>= 1.0 s` GPU clock-settling warmup and 5× alternating-order trials reporting **median [min–max]** (`Bidir H24 S=2048` BF16 FA2 settled at `2.09 [2.08–2.12] ms`, Sage `0.94 [0.93–0.94] ms`, `2.23×`; overall `2.22×–2.64×` vs our fused BF16 FA2).
+  - Updated `examples/03_dropin_linear_and_sage.py` comment to clarify `30×–54×` is against PyTorch default SDPA with AOTriton disabled (`2.22×–2.64×` vs fused BF16 FA2).
+- **Reproducible benchmark suite & raw silicon log:** Added `scripts/run_benchmarks.sh` and committed unedited RX 9060 XT (`gfx1200`) output in `benchmarks/results/rx9060xt_gfx1200.txt`.
+
 ## [0.1.0] — 2026-12-16
 
 First public release of **CrimsonRT** (`rdna4_kernels`) — a header-only, zero-Triton bare-metal HIP/ROCm C++20 kernel fusion library and PyTorch inference runtime built and benchmarked on **AMD Radeon RX 9060 XT 16 GB (`gfx1200`)** (`gfx1201` selectable via `RDNA4_GPU_TARGET=gfx1201`, untested on silicon).

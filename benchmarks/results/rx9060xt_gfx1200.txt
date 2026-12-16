@@ -1,0 +1,159 @@
+====================================================================================================
+  CrimsonRT Reproducible Silicon Benchmark Log
+  Date:    2026-12-16 12:02:26 UTC
+  GPU:     AMD Radeon RX 9060 XT (gfx1200)
+  Commit:  3454fd5
+  hipcc:   HIP version: 7.1.52801-9999
+  PyTorch: 2.13.0+rocm7.1 HIP: 7.1.52802
+====================================================================================================
+
+>>> [1/5] Building C++ benchmarks for gfx1200...
+Build complete.
+
+>>> [2/5] Running L01-L06 Fusions (bench_all_fusions)...
+====================================================================================================
+  rdna4_kernels — Full Verification & Fused-vs-Unfused Benchmark Suite (Levels 1..6)
+  GPU: AMD Radeon RX 9060 XT (gfx1200) | CUs: 16 | Clock: 2700 MHz | VRAM: 15.9 GB
+====================================================================================================
+
+  [Pre-Check] gfx1200 hw __builtin_amdgcn_cvt_pk_fp8_f32 OCP E4M3: EXACT MATCH (PASS)
+
+--- [Level 1] 01_gemm_bias_act.hpp (4096 x 4096 x 3072, GELU) ---
+  L1-BF16  GEMM+Bias+GELU                      | relL2=0.00288 [PASS] | Unfused= 1.864 ms | Fused= 1.619 ms | 1.15x |  63.65 TFLOPS
+  L1-FP8   GEMM+Bias+GELU                      | relL2=0.00287 [PASS] | Unfused= 1.188 ms | Fused= 0.962 ms | 1.23x | 107.10 TFLOPS
+  L1-NVFP4 GEMM+Bias+GELU                      | relL2=0.00287 [PASS] | Unfused= 2.066 ms | Fused= 1.783 ms | 1.16x |  57.81 TFLOPS
+
+--- [Level 2] 02_gemm_adaln_residual.hpp (4096 x 4096 x 4096, AdaLN-Zero + Res) ---
+  L2-BF16  AdaLN(PerCh)+Res                    | relL2=0.00270 [PASS] | Unfused= 2.738 ms | Fused= 2.417 ms | 1.13x |  56.87 TFLOPS
+  L2-FP8   AdaLN(PerTok)+Res                   | relL2=0.00270 [PASS] | Unfused= 1.698 ms | Fused= 1.603 ms | 1.06x |  85.72 TFLOPS
+  L2-NVFP4 OutProj+Res(Unit)                   | relL2=0.00283 [PASS] | Unfused= 2.640 ms | Fused= 2.264 ms | 1.17x |  60.70 TFLOPS
+
+--- [Level 3] 03_gemm_swiglu.hpp (4096 x 4096 x 3072, Dual-GEMM SwiGLU/GEGLU) ---
+  L3-BF16  Dual-GEMM SwiGLU                    | relL2=0.00340 [PASS] | Unfused= 3.394 ms | Fused= 3.018 ms | 1.12x |  68.32 TFLOPS
+  L3-FP8   Dual-GEMM SwiGLU                    | relL2=0.00340 [PASS] | Unfused= 2.038 ms | Fused= 1.783 ms | 1.14x | 115.64 TFLOPS
+  L3-NVFP4 Dual-GEMM GEGLU                     | relL2=0.00330 [PASS] | Unfused= 3.638 ms | Fused= 3.383 ms | 1.08x |  60.95 TFLOPS
+
+--- [Level 4] 04_pre_gemm_norm_hadamard_quant.hpp (M=4096, D=4096, 4-in-1 Pre-GEMM) ---
+  L4-BF16  Res+AdaLN+H128->BF16                | relL2=0.00322 [PASS] | Unfused= 1.255 ms | Fused= 0.692 ms | 1.81x | 291.06 GB/s
+  L4-FP8   Res+AdaLN+H128->1x128FP8            | relL2=0.01481 [PASS] | Unfused= 1.221 ms | Fused= 0.431 ms | 2.83x | 272.24 GB/s
+  L4-NVFP4 Res+RMSNorm+H16->NVFP4              | relL2=0.03878 [PASS] | Unfused= 1.128 ms | Fused= 0.393 ms | 2.87x | 282.89 GB/s
+
+--- [Level 5] 05_gemm_qk_rmsnorm_rope_hadamard.hpp (4-in-1 QKV Mega-Fusion) ---
+  L5-BF16  QKV+RMS+RoPE(Int)+H128              | relL2=0.00191 [PASS] | Unfused= 4.595 ms | Fused= 3.502 ms | 1.31x |  66.23 TFLOPS
+  L5-FP8   QKV+RMS+RoPE(Int)+H128              | relL2=0.00191 [PASS] | Unfused= 3.236 ms | Fused= 2.186 ms | 1.48x | 106.09 TFLOPS
+  L5-NVFP4 QKV+RMS+HalfRoPE64+H16              | relL2=0.00121 [PASS] | Unfused= 2.031 ms | Fused= 1.947 ms | 1.04x |  52.93 TFLOPS
+
+--- [Level 6] 06_gemm_swiglu_hadamard_quant.hpp (4096 x 4096 x 3072, 5-in-1 FFN) ---
+  L6-BF16  SwiGLU+H128->1x128FP8               | relL2=0.01542 [PASS] | Unfused= 3.816 ms | Fused= 3.097 ms | 1.23x |  66.57 TFLOPS
+  L6-FP8   SwiGLU+H128->1x128FP8               | relL2=0.01547 [PASS] | Unfused= 2.483 ms | Fused= 1.886 ms | 1.32x | 109.33 TFLOPS
+  L6-NVFP4 SwiGLU+H16->NVFP4                   | relL2=0.04099 [PASS] | Unfused= 4.142 ms | Fused= 3.526 ms | 1.17x |  58.47 TFLOPS
+
+====================================================================================================
+  SUMMARY: 18 / 18 FUSION TESTS PASSED
+====================================================================================================
+
+>>> [3/5] Running L07-L11 Advanced Fusions & FlashAttention-2 (bench_advanced_fusions)...
+====================================================================================================
+  rdna4_kernels — Advanced Mega-Fusion Suite (Levels 7..11) on AMD Radeon RX 9060 XT (gfx1200)
+====================================================================================================
+
+--- [Level 7] 07_gemm_gated_deltanet_proj.hpp (Qwen4-35B: 4096 x 6144 x 3072) ---
+  L7-BF16  DeltaNet QKVZ+SiLU+L2+H128          | relL2=0.00299 [PASS] | Unfused= 3.069 ms | Fused= 2.297 ms | 1.34x |  67.30 TFLOPS
+  L7-FP8   DeltaNet QKVZ+SiLU+L2+H128          | relL2=0.00299 [PASS] | Unfused= 2.167 ms | Fused= 1.418 ms | 1.53x | 109.02 TFLOPS
+  L7-NVFP4 DeltaNet QKVZ+SiLU+L2+H128          | relL2=0.00290 [PASS] | Unfused= 3.322 ms | Fused= 2.722 ms | 1.22x |  56.81 TFLOPS
+
+--- [Level 8] 08_gemm_qk_norm_rope_fp8_quant.hpp (5-in-1 QKV->FP8, 4096 x 9216 x 3072) ---
+  L8-BF16  5-in-1 QKV+RMS+RoPE+H128->FP8       | relL2=0.01340 [PASS] | Unfused= 5.022 ms | Fused= 3.555 ms | 1.41x |  65.24 TFLOPS
+  L8-FP8   5-in-1 QKV+RMS+RoPE+H128->FP8       | relL2=0.01340 [PASS] | Unfused= 3.641 ms | Fused= 2.277 ms | 1.60x | 101.85 TFLOPS
+
+--- [Level 9] 09_moe_router_topk_softmax.hpp (Inkling-2 E=128 & Qwen4 E=256, Top-8) ---
+  L9-BF16  Router E=128 Sigmoid+Top8           | relL2=0.00468 [PASS] | Unfused= 0.126 ms | Fused= 0.141 ms | 0.90x |  22.92 TFLOPS
+  L9-BF16  Router E=256 Softmax+Top8           | relL2=0.00714 [PASS] | Unfused= 0.211 ms | Fused= 0.282 ms | 0.75x |  30.49 TFLOPS
+  L9-FP8   Router E=256 Softmax+Top8           | relL2=0.00705 [PASS] | Unfused= 0.131 ms | Fused= 0.132 ms | 0.99x |  64.94 TFLOPS
+
+--- [Level 10] 10_moe_grouped_expert_swiglu.hpp (64 Active Experts, 4096 tok, N=1024, K=2048) ---
+  L10-BF16 GroupedMoE 64E SwiGLU+H128->FP8     | relL2=0.01539 [PASS] | Unfused= 4.060 ms | Fused= 2.986 ms | 1.36x |  11.46 TFLOPS
+  L10-FP8  GroupedMoE 64E SwiGLU+H128->FP8     | relL2=0.01535 [PASS] | Unfused= 2.768 ms | Fused= 1.406 ms | 1.97x |  24.34 TFLOPS
+
+--- [Level 11] 11_flash_attention_rdna4.hpp (Native WMMA FlashAttention-2, D=128) ---
+  L11-BF16 FlashAttn2 Bidir H24 S2048          | relL2=0.00304 [PASS] | Unfused= 4.181 ms | Fused= 2.110 ms | 1.98x |  24.42 TFLOPS
+  L11-BF16 FlashAttn2 Causal GQA 32:8 S2048    | relL2=0.00273 [PASS] | Unfused= 5.161 ms | Fused= 1.845 ms | 2.80x |  18.62 TFLOPS
+  L11-BF16 FlashAttn2 Bidir H24 S4096          | relL2=0.00303 [PASS] | Unfused=13.050 ms | Fused= 8.225 ms | 1.59x |  25.06 TFLOPS
+
+====================================================================================================
+  SUMMARY (L07..L11): 13 / 13 ADVANCED FUSION TESTS PASSED
+====================================================================================================
+
+>>> [4/5] Running L12 SageAttention-2++ Quality & Speed vs L11 FA2 (bench_sage_attention)...
+====================================================================================================
+  RDNA 4 SageAttention-2++ Lab: INT8/FP8 QK (+ K-Smooth + H128) + 64x1 Block-Scaled FP8 V
+  GPU: AMD Radeon RX 9060 XT (gfx1200)
+====================================================================================================
+
+====================================================================================================
+  QUALITY ABLATION: 1. Clean Gaussian Q, K, V (Bidirectional DiT) (S=512, H=8, D=128, Bidir)
+====================================================================================================
+  Attention Variant                                  | rel_L2    | SQNR (dB) | CosineSim  | MaxAbsErr
+  ---------------------------------------------------+-----------+-----------+------------+----------
+  1. BF16 FlashAttention-2 (baseline)                |   0.3027% |  50.38 dB |   0.999995 |   0.00045
+  2. INT8 QK (Plain) + BlockScaled FP8 V             |   3.6153% |  28.84 dB |   0.999346 |   0.00453
+  3. INT8 QK (+ K-Smooth) + BlockScaled FP8 V        |   3.6112% |  28.85 dB |   0.999348 |   0.00414
+  4. INT8 QK (+ K-Smooth + H128) + BlockScaled FP8 V |   3.6169% |  28.83 dB |   0.999346 |   0.00453
+  5. FP8  QK (Plain) + BlockScaled FP8 V             |   3.9992% |  27.96 dB |   0.999200 |   0.00516
+  6. FP8  QK (+ K-Smooth + H128) + BlockScaled FP8 V |   4.0014% |  27.96 dB |   0.999199 |   0.00471
+  7. INT8 QK (+ K-Smooth + H128) + PerCh FP8 V Turbo |   3.6465% |  28.76 dB |   0.999335 |   0.00473
+
+====================================================================================================
+  QUALITY ABLATION: 2. Outlier-Heavy Q/K/V (K-Bias + 10-15x Channel & Token Spikes) (S=512, H=8, D=128, Bidir)
+====================================================================================================
+  Attention Variant                                  | rel_L2    | SQNR (dB) | CosineSim  | MaxAbsErr
+  ---------------------------------------------------+-----------+-----------+------------+----------
+  1. BF16 FlashAttention-2 (baseline)                |   3.9743% |  28.01 dB |   0.999213 |   0.88315
+  2. INT8 QK (Plain) + BlockScaled FP8 V             |  18.8297% |  14.50 dB |   0.982262 |   3.23810
+  3. INT8 QK (+ K-Smooth) + BlockScaled FP8 V        |   6.1813% |  24.18 dB |   0.998089 |   1.48261
+  4. INT8 QK (+ K-Smooth + H128) + BlockScaled FP8 V |   4.7638% |  26.44 dB |   0.998865 |   0.75815
+  5. FP8  QK (Plain) + BlockScaled FP8 V             |  44.0803% |   7.12 dB |   0.907366 |   6.33343
+  6. FP8  QK (+ K-Smooth + H128) + BlockScaled FP8 V |   7.2315% |  22.82 dB |   0.997390 |   1.03423
+  7. INT8 QK (+ K-Smooth + H128) + PerCh FP8 V Turbo |   5.0712% |  25.90 dB |   0.998714 |   0.68109
+
+====================================================================================================
+  QUALITY ABLATION: 3. Outlier-Heavy Causal LLM Attention (Qwen4 / Inkling-2) (S=512, H=8, D=128, Causal)
+====================================================================================================
+  Attention Variant                                  | rel_L2    | SQNR (dB) | CosineSim  | MaxAbsErr
+  ---------------------------------------------------+-----------+-----------+------------+----------
+  1. BF16 FlashAttention-2 (baseline)                |   2.8313% |  30.96 dB |   0.999604 |   0.76523
+  2. INT8 QK (Plain) + BlockScaled FP8 V             |  16.3075% |  15.75 dB |   0.986708 |   4.30933
+  3. INT8 QK (+ K-Smooth) + BlockScaled FP8 V        |   5.0842% |  25.88 dB |   0.998712 |   1.37183
+  4. INT8 QK (+ K-Smooth + H128) + BlockScaled FP8 V |   4.0589% |  27.83 dB |   0.999181 |   0.96444
+  5. FP8  QK (Plain) + BlockScaled FP8 V             |  38.4136% |   8.31 dB |   0.931155 |  11.41861
+  6. FP8  QK (+ K-Smooth + H128) + BlockScaled FP8 V |   6.1131% |  24.27 dB |   0.998159 |   1.59760
+  7. INT8 QK (+ K-Smooth + H128) + PerCh FP8 V Turbo |   4.2129% |  27.51 dB |   0.999112 |   1.00933
+
+====================================================================================================
+  SPEED BENCHMARK (AMD Radeon RX 9060 XT gfx1200): BF16 FA2 vs SageAttn (>=1s warmup, 5x swapped-order, med [min-max])
+====================================================================================================
+  Bidir  H24:24  S=2048 (DiT) | BF16= 2.09 [2.08-2.12]ms (24.7T) | INT8+BlkV= 0.97 [0.96-0.98]ms (53.2T, 2.16x) | INT8+PerChV= 0.94 [0.93-0.94]ms ( 55.1T, 2.23x) | FP8+PerChV= 0.93 [0.93-0.95]ms ( 55.4T)
+  Causal H32:8   S=2048 (LLM) | BF16= 1.77 [1.76-1.77]ms (19.5T) | INT8+BlkV= 0.74 [0.73-0.75]ms (46.4T, 2.38x) | INT8+PerChV= 0.72 [0.70-0.73]ms ( 47.6T, 2.45x) | FP8+PerChV= 0.73 [0.72-0.73]ms ( 47.2T)
+  Bidir  H24:24  S=4096 (Vid) | BF16= 7.71 [7.63-7.77]ms (26.8T) | INT8+BlkV= 3.64 [3.61-3.66]ms (56.7T, 2.12x) | INT8+PerChV= 3.47 [3.44-3.50]ms ( 59.4T, 2.22x) | FP8+PerChV= 3.56 [3.53-3.56]ms ( 57.9T)
+  Causal H32:8   S=4096 (LLM) | BF16= 6.42 [6.41-6.52]ms (21.4T) | INT8+BlkV= 2.62 [2.62-2.67]ms (52.4T, 2.45x) | INT8+PerChV= 2.54 [2.51-2.56]ms ( 54.2T, 2.53x) | FP8+PerChV= 2.53 [2.53-2.54]ms ( 54.3T)
+  Bidir  H24:24  S=8192 (Vid) | BF16=30.72 [30.12-31.18]ms (26.8T) | INT8+BlkV=14.19 [14.16-14.24]ms (58.1T, 2.16x) | INT8+PerChV=13.70 [13.69-13.72]ms ( 60.2T, 2.24x) | FP8+PerChV=13.98 [13.97-14.00]ms ( 59.0T)
+  Causal H32:8   S=8192 (LLM) | BF16=25.11 [24.83-25.54]ms (21.9T) | INT8+BlkV= 9.89 [9.82-9.95]ms (55.6T, 2.54x) | INT8+PerChV= 9.52 [9.44-9.55]ms ( 57.8T, 2.64x) | FP8+PerChV= 9.73 [9.71-9.78]ms ( 56.5T)
+====================================================================================================
+
+>>> [5/5] Running PyTorch Extension Verification (python/rdna4_kernels/test_ops.py)...
+================================================================================================
+  rdna4_kernels PyTorch Extension Verification — AMD Radeon RX 9060 XT
+================================================================================================
+  [DeepGEMM Linear 4096x 3072x3072] relL2=0.0363 Cos=0.99934 | BF16= 1.073ms -> RDNA4-FP8= 1.055ms (1.02x)
+  [DeepGEMM Linear 4096x12288x3072] relL2=0.0363 Cos=0.99934 | BF16= 4.897ms -> RDNA4-FP8= 3.615ms (1.35x)
+  [DeepGEMM Linear    1x12288x4096] relL2=0.0356 Cos=0.99937 | BF16= 0.380ms -> RDNA4-FP8= 0.166ms (2.29x)
+  [NVFP4 H128 Lin  4096x 3072x3072] relL2=0.1247 Cos=0.99224 | BF16= 1.044ms -> RDNA4-FP4= 1.588ms (0.66x)
+  [NVFP4 H128 Lin     1x12288x4096] relL2=0.1235 Cos=0.99237 | BF16= 0.382ms -> RDNA4-FP4= 0.063ms (6.04x)
+  [SageAttn DiT Bidir H24 S=4096  ] relL2=0.0372 Cos=0.99931 | Torch-SDPA=154.63ms ( 1.3T) -> Sage=  5.16ms (39.9T, 29.94x)
+  [SageAttn LLM Causal H32 S=4096 ] relL2=0.0346 Cos=0.99940 | Torch-SDPA=226.97ms ( 0.6T) -> Sage=  4.19ms (32.8T, 54.15x)
+  [L16 VAE GN+SiLU C=512  128x 128] SQNR= 58.5dB | FP32-Torch= 0.574ms -> L16-FP16= 0.069ms (8.35x)
+  [L16 VAE GN+SiLU C=256  512x 512] SQNR= 58.5dB | FP32-Torch= 4.661ms -> L16-FP16= 1.405ms (3.32x)
+  [L16 VAE GN+SiLU C=128 1024x1024] SQNR= 58.5dB | FP32-Torch= 9.294ms -> L16-FP16= 2.813ms (3.30x)
+================================================================================================
+  ALL PYTORCH EXTENSION TESTS PASSED!
+================================================================================================

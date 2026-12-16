@@ -23,7 +23,8 @@ def main():
     print("DeepGEMM FP8 CosSim:", float(F.cosine_similarity(y_fp8.float().flatten(), y_ref.float().flatten(), dim=0)))
     print("NVFP4 4/6 H128 CosSim:", float(F.cosine_similarity(y_fp4.float().flatten(), y_ref.float().flatten(), dim=0)))
 
-    # 2. Drop-in SDPA Context Manager -> automatically routes D=128 attention to L12 Turbo SageAttention-2++ (30x-54x faster!)
+    # 2. Drop-in SDPA Context Manager -> routes D=128 attention to L12 SageAttention-2++
+    #    (30x-54x vs PyTorch default SDPA when AOTriton is disabled; 2.22x-2.64x vs fused BF16 FlashAttention-2)
     q = torch.randn(1, 24, 4096, 128, device="cuda", dtype=torch.bfloat16)
     k = torch.randn(1, 24, 4096, 128, device="cuda", dtype=torch.bfloat16)
     v = torch.randn(1, 24, 4096, 128, device="cuda", dtype=torch.bfloat16)

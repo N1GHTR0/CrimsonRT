@@ -623,6 +623,17 @@ int main() {
         HIP_CHECK(hipMemcpy(dV, dA_bf16 + 1024, qkv_elems * 2, hipMemcpyDeviceToDevice));
 
         double flops_bi = 4.0 * B * Hq * S * S * D;
+        // Settle GPU clocks >= 1.0s before L11 FA2 timing
+        {
+            hipEvent_t ws, we; HIP_CHECK(hipEventCreate(&ws)); HIP_CHECK(hipEventCreate(&we));
+            float wms = 0.0f; HIP_CHECK(hipEventRecord(ws));
+            do {
+                flash_attention_bf16_d128<false>(dQ, dK, dV, dOF, B, Hq, Hkv, S, S, sm_scale);
+                HIP_CHECK(hipEventRecord(we)); HIP_CHECK(hipEventSynchronize(we));
+                HIP_CHECK(hipEventElapsedTime(&wms, ws, we));
+            } while (wms < 1000.0f);
+            HIP_CHECK(hipEventDestroy(ws)); HIP_CHECK(hipEventDestroy(we));
+        }
         double u_ms = bench_ms([&]{
             for (int h = 0; h < Hq; h++) {
                 const uint16_t* qh = dQ + (size_t)h * S * D;

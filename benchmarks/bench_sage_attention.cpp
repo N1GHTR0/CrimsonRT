@@ -84,6 +84,21 @@ static Metrics eval_metrics(const std::vector<uint16_t>& got, const std::vector<
 }
 
 template <typename Fn>
+void warmup_min_ms(Fn&& fn, double min_warmup_ms = 1000.0) {
+    hipEvent_t s, e;
+    HIP_CHECK(hipEventCreate(&s)); HIP_CHECK(hipEventCreate(&e));
+    float elapsed = 0.0f;
+    HIP_CHECK(hipEventRecord(s));
+    do {
+        fn();
+        HIP_CHECK(hipEventRecord(e));
+        HIP_CHECK(hipEventSynchronize(e));
+        HIP_CHECK(hipEventElapsedTime(&elapsed, s, e));
+    } while ((double)elapsed < min_warmup_ms);
+    HIP_CHECK(hipEventDestroy(s)); HIP_CHECK(hipEventDestroy(e));
+}
+
+template <typename Fn>
 double bench_ms(Fn&& fn, int warmup = 3, int iters = 15) {
     for (int i = 0; i < warmup; i++) fn();
     HIP_CHECK(hipDeviceSynchronize());
@@ -100,6 +115,15 @@ double bench_ms(Fn&& fn, int warmup = 3, int iters = 15) {
     HIP_CHECK(hipEventDestroy(s)); HIP_CHECK(hipEventDestroy(e));
     std::sort(times.begin(), times.end());
     return (double)times[iters / 2];
+}
+
+struct TrialStats {
+    double med, min_v, max_v;
+};
+
+static TrialStats summarize_trials(std::vector<double> vals) {
+    std::sort(vals.begin(), vals.end());
+    return {vals[vals.size() / 2], vals.front(), vals.back()};
 }
 
 static void run_quality_ablation(const char* title, bool add_outliers, bool causal) {
@@ -254,37 +278,66 @@ static void run_speed_bench(const char* name, int Hq, int Hkv, int S, bool causa
 
     double flops = (causal ? 2.0 : 4.0) * B * Hq * (double)S * S * D;
 
-    double bf16_ms = bench_ms([&]{
+    auto run_bf16 = [&]{
         if (causal) flash_attention_bf16_d128<true>(dQ, dK, dV, dO, B, Hq, Hkv, S, S, sm_scale);
         else        flash_attention_bf16_d128<false>(dQ, dK, dV, dO, B, Hq, Hkv, S, S, sm_scale);
-    });
+    };
 
-    // Prep once for core-only timing
+    // Separate prepped V buffers for 64x1 block-scaled vs per-channel FP8 V so order can be swapped freely
+    uint8_t *dVq_pch; float *dsV_pch;
+    HIP_CHECK(hipMalloc(&dVq_pch, kv_elems));
+    HIP_CHECK(hipMalloc(&dsV_pch, Hkv * D * 4));
     sage_prep_q<QKQuantMode::INT8, 128>(dQ, dQq, dsQ, B, Hq, S);
     sage_prep_k<QKQuantMode::INT8, 128, true>(dK, dMeanK, dKq, dsK, B, Hkv, S);
     sage_prep_v_blockscaled_fp8(dV, dVq, dsV, B, Hkv, S);
+    sage_prep_v_perchannel_fp8(dV, dVq_pch, dsV_pch, B, Hkv, S);
 
-    double i8_blk_ms = bench_ms([&]{
+    auto run_i8_blk = [&]{
         if (causal) sage_attention_d128<QKQuantMode::INT8, true, true>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
         else        sage_attention_d128<QKQuantMode::INT8, false, true>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
-    });
-    sage_prep_v_perchannel_fp8(dV, dVq, dsV, B, Hkv, S);
-    double i8_pch_ms = bench_ms([&]{
-        if (causal) sage_attention_d128<QKQuantMode::INT8, true, false>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
-        else        sage_attention_d128<QKQuantMode::INT8, false, false>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
-    });
-    double fp8_pch_ms = bench_ms([&]{
-        if (causal) sage_attention_d128<QKQuantMode::FP8, true, false>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
-        else        sage_attention_d128<QKQuantMode::FP8, false, false>(dQq, dsQ, dKq, dsK, dVq, dsV, dO, B, Hq, Hkv, S, S, sm_scale);
-    });
+    };
+    auto run_i8_pch = [&]{
+        if (causal) sage_attention_d128<QKQuantMode::INT8, true, false>(dQq, dsQ, dKq, dsK, dVq_pch, dsV_pch, dO, B, Hq, Hkv, S, S, sm_scale);
+        else        sage_attention_d128<QKQuantMode::INT8, false, false>(dQq, dsQ, dKq, dsK, dVq_pch, dsV_pch, dO, B, Hq, Hkv, S, S, sm_scale);
+    };
+    auto run_fp8_pch = [&]{
+        if (causal) sage_attention_d128<QKQuantMode::FP8, true, false>(dQq, dsQ, dKq, dsK, dVq_pch, dsV_pch, dO, B, Hq, Hkv, S, S, sm_scale);
+        else        sage_attention_d128<QKQuantMode::FP8, false, false>(dQq, dsQ, dKq, dsK, dVq_pch, dsV_pch, dO, B, Hq, Hkv, S, S, sm_scale);
+    };
 
-    printf("  %-26s | BF16=%5.2fms (%4.1fT) | INT8+BlkV=%5.2fms (%4.1fT, %4.2fx) | INT8+PerChV=%5.2fms (%5.1fT, %4.2fx) | FP8+PerChV=%5.2fms (%5.1fT)\n",
+    // Settle GPU boost clocks with >= 1.0 second warmup before measuring
+    warmup_min_ms(run_bf16, 1000.0);
+
+    // 5 independent trials with alternating order (even: BF16->Sage, odd: Sage->BF16)
+    constexpr int N_TRIALS = 5;
+    std::vector<double> t_bf16(N_TRIALS), t_i8_blk(N_TRIALS), t_i8_pch(N_TRIALS), t_fp8_pch(N_TRIALS);
+    for (int tr = 0; tr < N_TRIALS; tr++) {
+        if (tr % 2 == 0) {
+            t_bf16[tr]    = bench_ms(run_bf16, 3, 15);
+            t_i8_blk[tr]  = bench_ms(run_i8_blk, 3, 15);
+            t_i8_pch[tr]  = bench_ms(run_i8_pch, 3, 15);
+            t_fp8_pch[tr] = bench_ms(run_fp8_pch, 3, 15);
+        } else {
+            t_fp8_pch[tr] = bench_ms(run_fp8_pch, 3, 15);
+            t_i8_pch[tr]  = bench_ms(run_i8_pch, 3, 15);
+            t_i8_blk[tr]  = bench_ms(run_i8_blk, 3, 15);
+            t_bf16[tr]    = bench_ms(run_bf16, 3, 15);
+        }
+    }
+
+    TrialStats s_bf16    = summarize_trials(t_bf16);
+    TrialStats s_i8_blk  = summarize_trials(t_i8_blk);
+    TrialStats s_i8_pch  = summarize_trials(t_i8_pch);
+    TrialStats s_fp8_pch = summarize_trials(t_fp8_pch);
+
+    printf("  %-26s | BF16=%5.2f [%4.2f-%4.2f]ms (%4.1fT) | INT8+BlkV=%5.2f [%4.2f-%4.2f]ms (%4.1fT, %4.2fx) | INT8+PerChV=%5.2f [%4.2f-%4.2f]ms (%5.1fT, %4.2fx) | FP8+PerChV=%5.2f [%4.2f-%4.2f]ms (%5.1fT)\n",
            name,
-           bf16_ms, flops / (bf16_ms * 1e9),
-           i8_blk_ms, flops / (i8_blk_ms * 1e9), bf16_ms / i8_blk_ms,
-           i8_pch_ms, flops / (i8_pch_ms * 1e9), bf16_ms / i8_pch_ms,
-           fp8_pch_ms, flops / (fp8_pch_ms * 1e9));
+           s_bf16.med, s_bf16.min_v, s_bf16.max_v, flops / (s_bf16.med * 1e9),
+           s_i8_blk.med, s_i8_blk.min_v, s_i8_blk.max_v, flops / (s_i8_blk.med * 1e9), s_bf16.med / s_i8_blk.med,
+           s_i8_pch.med, s_i8_pch.min_v, s_i8_pch.max_v, flops / (s_i8_pch.med * 1e9), s_bf16.med / s_i8_pch.med,
+           s_fp8_pch.med, s_fp8_pch.min_v, s_fp8_pch.max_v, flops / (s_fp8_pch.med * 1e9));
 
+    HIP_CHECK(hipFree(dVq_pch)); HIP_CHECK(hipFree(dsV_pch));
     HIP_CHECK(hipFree(dQ)); HIP_CHECK(hipFree(dK)); HIP_CHECK(hipFree(dV)); HIP_CHECK(hipFree(dO));
     HIP_CHECK(hipFree(dQq)); HIP_CHECK(hipFree(dKq)); HIP_CHECK(hipFree(dVq));
     HIP_CHECK(hipFree(dsQ)); HIP_CHECK(hipFree(dsK)); HIP_CHECK(hipFree(dsV)); HIP_CHECK(hipFree(dMeanK));
@@ -303,9 +356,10 @@ int main() {
     run_quality_ablation("2. Outlier-Heavy Q/K/V (K-Bias + 10-15x Channel & Token Spikes)", true, false);
     run_quality_ablation("3. Outlier-Heavy Causal LLM Attention (Qwen4 / Inkling-2)", true, true);
 
-    // Part 2: Full Speed Benchmark vs BF16 FlashAttention-2
+    // Part 2: Full Speed Benchmark vs BF16 FlashAttention-2 (>=1s warmup, 5x alternating-order trials, median [min-max])
     printf("====================================================================================================\n");
-    printf("  SPEED BENCHMARK (RX 9060 XT gfx1200): BF16 FlashAttn-2 vs SageAttn INT8+FP8 vs FP8+FP8\n");
+    printf("  SPEED BENCHMARK (%s %s): BF16 FA2 vs SageAttn (>=1s warmup, 5x swapped-order, med [min-max])\n",
+           prop.name, prop.gcnArchName);
     printf("====================================================================================================\n");
     run_speed_bench("Bidir  H24:24  S=2048 (DiT)",  24, 24, 2048, false);
     run_speed_bench("Causal H32:8   S=2048 (LLM)",  32,  8, 2048, true);
