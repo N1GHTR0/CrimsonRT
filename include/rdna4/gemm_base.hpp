@@ -35,6 +35,10 @@ __device__ __forceinline__ uint16_t float_to_bf16_rn(float f) {
     return (uint16_t)((u + 0x7FFF + ((u >> 16) & 1)) >> 16);
 }
 
+__device__ __forceinline__ float bf16_to_float(uint16_t h) {
+    return __uint_as_float((uint32_t)h << 16);
+}
+
 __device__ __forceinline__ float e4m3_to_f32(uint8_t x) {
     uint32_t sign = (uint32_t)(x & 0x80u) << 24;
     uint32_t e = (x >> 3) & 0xFu;
@@ -1171,7 +1175,9 @@ void nvfp4_gemm_smallM_128x128_4w(const uint8_t* __restrict__ A_fp4,
                                   const uint8_t* __restrict__ scaleB,
                                   uint16_t* __restrict__ C,
                                   int M, int N, int K,
-                                  float global_scale) {
+                                  float global_scale,
+                                  const uint16_t* __restrict__ bias = nullptr,
+                                  const float* __restrict__ scaleA_tok = nullptr) {
     constexpr int BN = 128, BK = 128;
     constexpr int A_ITERS = BM / 32; // 1 for BM=32, 2 for BM=64
     constexpr int WN_TILES = (BM == 32) ? 2 : 4;
@@ -1298,13 +1304,18 @@ void nvfp4_gemm_smallM_128x128_4w(const uint8_t* __restrict__ A_fp4,
     #pragma unroll
     for (int i = 0; i < 2; i++)
         #pragma unroll
-        for (int j = 0; j < WN_TILES; j++) {
-            int col = bn + wn + j * 16 + idx;
-            if (col < N) {
+        for (int r = 0; r < 8; r++) {
+            int row = bm + wm + i * 16 + half * 8 + r;
+            if (row < M) {
+                float rs = global_scale * (scaleA_tok ? scaleA_tok[row] : 1.0f);
                 #pragma unroll
-                for (int r = 0; r < 8; r++) {
-                    int row = bm + wm + i * 16 + half * 8 + r;
-                    if (row < M) C[(size_t)row * N + col] = float_to_bf16_rn(acc[i][j][r] * global_scale);
+                for (int j = 0; j < WN_TILES; j++) {
+                    int col = bn + wn + j * 16 + idx;
+                    if (col < N) {
+                        float val = acc[i][j][r] * rs;
+                        if (bias) val += bf16_to_float(bias[col]);
+                        C[(size_t)row * N + col] = float_to_bf16_rn(val);
+                    }
                 }
             }
         }
@@ -1318,7 +1329,9 @@ void nvfp4_gemm_128x128x128_8w_dbl(const uint8_t* __restrict__ A_fp4,
                                    const uint8_t* __restrict__ scaleB,
                                    uint16_t* __restrict__ C,
                                    int M, int N, int K,
-                                   float global_scale) {
+                                   float global_scale,
+                                   const uint16_t* __restrict__ bias = nullptr,
+                                   const float* __restrict__ scaleA_tok = nullptr) {
     constexpr int BM = 128, BN = 128, BK = 128;
     __shared__ v4u      sA[2][BM][4];
     __shared__ v4u      sB[2][BN][4];
@@ -1429,13 +1442,18 @@ void nvfp4_gemm_128x128x128_8w_dbl(const uint8_t* __restrict__ A_fp4,
     #pragma unroll
     for (int i = 0; i < 2; i++)
         #pragma unroll
-        for (int j = 0; j < 4; j++) {
-            int col = bn + wn + j * 16 + idx;
-            if (col < N) {
+        for (int r = 0; r < 8; r++) {
+            int row = bm + wm + i * 16 + half * 8 + r;
+            if (row < M) {
+                float rs = global_scale * (scaleA_tok ? scaleA_tok[row] : 1.0f);
                 #pragma unroll
-                for (int r = 0; r < 8; r++) {
-                    int row = bm + wm + i * 16 + half * 8 + r;
-                    if (row < M) C[(size_t)row * N + col] = float_to_bf16_rn(acc[i][j][r] * global_scale);
+                for (int j = 0; j < 4; j++) {
+                    int col = bn + wn + j * 16 + idx;
+                    if (col < N) {
+                        float val = acc[i][j][r] * rs;
+                        if (bias) val += bf16_to_float(bias[col]);
+                        C[(size_t)row * N + col] = float_to_bf16_rn(val);
+                    }
                 }
             }
         }
@@ -2737,7 +2755,9 @@ template <int GROUP_M>
 __global__ __launch_bounds__(512, 2)
 void nvfp4_gemm_128x256x32_16w_dbl_lds(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B,
                                        const uint8_t* __restrict__ sA_sc, const uint8_t* __restrict__ sB_sc,
-                                       uint16_t* __restrict__ C, int M, int N, int K, float gscale) {
+                                       uint16_t* __restrict__ C, int M, int N, int K, float gscale,
+                                       const uint16_t* __restrict__ bias = nullptr,
+                                       const float* __restrict__ scaleA_tok = nullptr) {
     constexpr int BM = 128, BN = 256, BK = 32;
     __shared__ v4u sA[2][BM][4];
     __shared__ v4u sB[2][BN][4];
@@ -2858,13 +2878,18 @@ void nvfp4_gemm_128x256x32_16w_dbl_lds(const uint8_t* __restrict__ A, const uint
     #pragma unroll
     for (int i = 0; i < 2; i++)
         #pragma unroll
-        for (int j = 0; j < 4; j++) {
-            int col = bn + wn + j * 16 + idx;
-            if (col < N) {
+        for (int r = 0; r < 8; r++) {
+            int row = bm + wm + i * 16 + half * 8 + r;
+            if (row < M) {
+                float rs = gscale * (scaleA_tok ? scaleA_tok[row] : 1.0f);
                 #pragma unroll
-                for (int r = 0; r < 8; r++) {
-                    int row = bm + wm + i * 16 + half * 8 + r;
-                    if (row < M) C[(size_t)row * N + col] = float_to_bf16_rn(acc[i][j][r] * gscale);
+                for (int j = 0; j < 4; j++) {
+                    int col = bn + wn + j * 16 + idx;
+                    if (col < N) {
+                        float val = acc[i][j][r] * rs;
+                        if (bias) val += bf16_to_float(bias[col]);
+                        C[(size_t)row * N + col] = float_to_bf16_rn(val);
+                    }
                 }
             }
         }
@@ -2875,7 +2900,9 @@ template <int GROUP_M>
 __global__ __launch_bounds__(512, 2)
 void nvfp4_gemm_128x256x64_16w_pref(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B,
                                     const uint8_t* __restrict__ sA_sc, const uint8_t* __restrict__ sB_sc,
-                                    uint16_t* __restrict__ C, int M, int N, int K, float gscale) {
+                                    uint16_t* __restrict__ C, int M, int N, int K, float gscale,
+                                    const uint16_t* __restrict__ bias = nullptr,
+                                    const float* __restrict__ scaleA_tok = nullptr) {
     constexpr int BM = 128, BN = 256, BK = 64;
     __shared__ v4u sA[BM][8];
     __shared__ v4u sB[BN][8];
@@ -2983,13 +3010,18 @@ void nvfp4_gemm_128x256x64_16w_pref(const uint8_t* __restrict__ A, const uint8_t
     #pragma unroll
     for (int i = 0; i < 2; i++)
         #pragma unroll
-        for (int j = 0; j < 4; j++) {
-            int col = bn + wn + j * 16 + idx;
-            if (col < N) {
+        for (int r = 0; r < 8; r++) {
+            int row = bm + wm + i * 16 + half * 8 + r;
+            if (row < M) {
+                float rs = gscale * (scaleA_tok ? scaleA_tok[row] : 1.0f);
                 #pragma unroll
-                for (int r = 0; r < 8; r++) {
-                    int row = bm + wm + i * 16 + half * 8 + r;
-                    if (row < M) C[(size_t)row * N + col] = float_to_bf16_rn(acc[i][j][r] * gscale);
+                for (int j = 0; j < 4; j++) {
+                    int col = bn + wn + j * 16 + idx;
+                    if (col < N) {
+                        float val = acc[i][j][r] * rs;
+                        if (bias) val += bf16_to_float(bias[col]);
+                        C[(size_t)row * N + col] = float_to_bf16_rn(val);
+                    }
                 }
             }
         }
@@ -3116,7 +3148,9 @@ template <int GROUP_M>
 __global__ __launch_bounds__(256, 4)
 void nvfp4_gemm_128x128x32_8w_dbl_lds(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B,
                                       const uint8_t* __restrict__ sA_sc, const uint8_t* __restrict__ sB_sc,
-                                      uint16_t* __restrict__ C, int M, int N, int K, float gscale) {
+                                      uint16_t* __restrict__ C, int M, int N, int K, float gscale,
+                                      const uint16_t* __restrict__ bias = nullptr,
+                                      const float* __restrict__ scaleA_tok = nullptr) {
     constexpr int BM = 128, BN = 128, BK = 32;
     __shared__ v4u sA[2][BM][4];
     __shared__ v4u sB[2][BN][4];
@@ -3242,13 +3276,18 @@ void nvfp4_gemm_128x128x32_8w_dbl_lds(const uint8_t* __restrict__ A, const uint8
     #pragma unroll
     for (int i = 0; i < 2; i++)
         #pragma unroll
-        for (int j = 0; j < 4; j++) {
-            int col = bn + wn + j * 16 + idx;
-            if (col < N) {
+        for (int r = 0; r < 8; r++) {
+            int row = bm + wm + i * 16 + half * 8 + r;
+            if (row < M) {
+                float rs = gscale * (scaleA_tok ? scaleA_tok[row] : 1.0f);
                 #pragma unroll
-                for (int r = 0; r < 8; r++) {
-                    int row = bm + wm + i * 16 + half * 8 + r;
-                    if (row < M) C[(size_t)row * N + col] = float_to_bf16_rn(acc[i][j][r] * gscale);
+                for (int j = 0; j < 4; j++) {
+                    int col = bn + wn + j * 16 + idx;
+                    if (col < N) {
+                        float val = acc[i][j][r] * rs;
+                        if (bias) val += bf16_to_float(bias[col]);
+                        C[(size_t)row * N + col] = float_to_bf16_rn(val);
+                    }
                 }
             }
         }
@@ -3333,31 +3372,33 @@ inline void gemm_deepgemm_fp8(const uint8_t* A, const uint8_t* B,
 inline void gemm_nvfp4(const uint8_t* A_fp4, const uint8_t* B_fp4,
                        const uint8_t* scaleA, const uint8_t* scaleB,
                        uint16_t* C, int M, int N, int K,
-                       float global_scale, hipStream_t stream = 0) {
+                       float global_scale, hipStream_t stream = 0,
+                       const uint16_t* bias = nullptr,
+                       const float* scaleA_tok = nullptr) {
     bool k_tail128 = (K % 128 != 0);
     int ctas_128x256 = ((M + 127) / 128) * ((N + 255) / 256);
     if (M <= 32) {
         dim3 grid((N + 127) / 128, (M + 31) / 32);
-        if (!k_tail128) nvfp4_gemm_smallM_128x128_4w<32, false><<<grid, 128, 0, stream>>>(A_fp4, B_fp4, scaleA, scaleB, C, M, N, K, global_scale);
-        else            nvfp4_gemm_smallM_128x128_4w<32, true> <<<grid, 128, 0, stream>>>(A_fp4, B_fp4, scaleA, scaleB, C, M, N, K, global_scale);
+        if (!k_tail128) nvfp4_gemm_smallM_128x128_4w<32, false><<<grid, 128, 0, stream>>>(A_fp4, B_fp4, scaleA, scaleB, C, M, N, K, global_scale, bias, scaleA_tok);
+        else            nvfp4_gemm_smallM_128x128_4w<32, true> <<<grid, 128, 0, stream>>>(A_fp4, B_fp4, scaleA, scaleB, C, M, N, K, global_scale, bias, scaleA_tok);
     } else if (M <= 64) {
         dim3 grid((N + 127) / 128, (M + 63) / 64);
-        if (!k_tail128) nvfp4_gemm_smallM_128x128_4w<64, false><<<grid, 128, 0, stream>>>(A_fp4, B_fp4, scaleA, scaleB, C, M, N, K, global_scale);
-        else            nvfp4_gemm_smallM_128x128_4w<64, true> <<<grid, 128, 0, stream>>>(A_fp4, B_fp4, scaleA, scaleB, C, M, N, K, global_scale);
+        if (!k_tail128) nvfp4_gemm_smallM_128x128_4w<64, false><<<grid, 128, 0, stream>>>(A_fp4, B_fp4, scaleA, scaleB, C, M, N, K, global_scale, bias, scaleA_tok);
+        else            nvfp4_gemm_smallM_128x128_4w<64, true> <<<grid, 128, 0, stream>>>(A_fp4, B_fp4, scaleA, scaleB, C, M, N, K, global_scale, bias, scaleA_tok);
     } else if (K % 64 == 0 && N >= 256 && ctas_128x256 >= 16) {
         // V3 128x256x64 uint64 micro-block prefetch (155 VGPR, 8w/SIMD, 0 spill -> +15-48% over 256x256 sgl!)
         dim3 grid((N + 255) / 256, (M + 127) / 128);
-        nvfp4_gemm_128x256x64_16w_pref<8><<<grid, 512, 0, stream>>>(A_fp4, B_fp4, scaleA, scaleB, C, M, N, K, global_scale);
+        nvfp4_gemm_128x256x64_16w_pref<8><<<grid, 512, 0, stream>>>(A_fp4, B_fp4, scaleA, scaleB, C, M, N, K, global_scale, bias, scaleA_tok);
     } else if (K % 32 == 0 && N >= 256 && ctas_128x256 >= 16) {
         dim3 grid((N + 255) / 256, (M + 127) / 128);
-        nvfp4_gemm_128x256x32_16w_dbl_lds<4><<<grid, 512, 0, stream>>>(A_fp4, B_fp4, scaleA, scaleB, C, M, N, K, global_scale);
+        nvfp4_gemm_128x256x32_16w_dbl_lds<4><<<grid, 512, 0, stream>>>(A_fp4, B_fp4, scaleA, scaleB, C, M, N, K, global_scale, bias, scaleA_tok);
     } else if (K % 32 == 0) {
         // Fast Global->LDS FP16 128x128x32 (2x more CTAs for MoE M=128..256 & odd-K=1600!)
         dim3 grid((N + 127) / 128, (M + 127) / 128);
-        nvfp4_gemm_128x128x32_8w_dbl_lds<8><<<grid, 256, 0, stream>>>(A_fp4, B_fp4, scaleA, scaleB, C, M, N, K, global_scale);
+        nvfp4_gemm_128x128x32_8w_dbl_lds<8><<<grid, 256, 0, stream>>>(A_fp4, B_fp4, scaleA, scaleB, C, M, N, K, global_scale, bias, scaleA_tok);
     } else {
         dim3 grid((N + 127) / 128, (M + 127) / 128);
-        nvfp4_gemm_128x128x128_8w_dbl<8, true><<<grid, 256, 0, stream>>>(A_fp4, B_fp4, scaleA, scaleB, C, M, N, K, global_scale);
+        nvfp4_gemm_128x128x128_8w_dbl<8, true><<<grid, 256, 0, stream>>>(A_fp4, B_fp4, scaleA, scaleB, C, M, N, K, global_scale, bias, scaleA_tok);
     }
 }
 

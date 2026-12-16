@@ -2,7 +2,7 @@
 
 [![Architecture](https://img.shields.io/badge/AMD-RDNA%204%20(gfx1200%20%2F%20gfx1201)-red)]()
 [![ROCm](https://img.shields.io/badge/ROCm-7.1%2B%20%2F%20HIP%20C%2B%2B17-blue)]()
-[![Zero Spill](https://img.shields.io/badge/VGPR%20Spills-0%20%2F%20471%20Kernels-brightgreen)]()
+[![Zero Spill](https://img.shields.io/badge/VGPR%20Spills-0%20%2F%20498%20Kernels-brightgreen)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 A **header-only**, **100% zero-VGPR-spill** HIP/ROCm kernel library built specifically for **AMD RDNA 4 GPUs** (Radeon RX 9060 XT `gfx1200`, RX 9070 / 9070 XT `gfx1201`).
@@ -49,14 +49,16 @@ rdna4_kernels/
 │   ├── 14_flash_decoding_splitkv.hpp         # [L14] GQA-Shared Split-KV FlashDecoding (BF16 & INT8-K/FP8-V KV-Cache, Sq=1)
 │   ├── 15_gemv_decode.hpp                    # [L15] Bandwidth-Saturating Decode GEMV (M=1..8, BF16 / DeepGEMM FP8 / NVFP4 + SwiGLU)
 │   ├── 16_vae_groupnorm_silu.hpp             # [L16/L16b] Fused FP16/BF16 VAE GroupNorm(G=32)+SiLU & Spatial RMSNorm+SiLU
-│   ├── 17_inkling2_moe_nvfp4_mxfp8.hpp       # [L17] Native Inkling-2-Mini NVFP4 (4/6) & MXFP8 (ue8m0) Single-Launch MoE Decode
-│   └── quant_ops.hpp                         # GPU-Accelerated Zero-Spill DeepGEMM FP8, NVFP4 (4/6), FWHT & SwiGLU-Quant Ops
+│   ├── 17_inkling2_moe_nvfp4_mxfp8.hpp       # [L17/L17b] Native Inkling-2-Mini NVFP4 (4/6) & MXFP8 (ue8m0) Direct + Grouped DSpark MTP MoE
+│   └── quant_ops.hpp                         # GPU-Accelerated Zero-Spill DeepGEMM FP8, Per-Token NVFP4 (4/6), FWHT & SwiGLU-Quant Ops
 ├── csrc/
-│   └── rdna4_ops.hip                         # PyTorch C++/HIP Extension (_rdna4_ops: 164 HIP kernels, 0 VGPR spills)
+│   └── rdna4_ops.hip                         # PyTorch C++/HIP Extension (_rdna4_ops: 185 HIP kernels, 0 VGPR spills)
 ├── python/
 │   ├── build_ext.py                          # Direct hipcc builder + automatic VGPR spill checker
 │   ├── bench_qwen_image_21.py                # End-to-End Qwen-Image 2.1 DiT + VAE benchmark (RX 9060 XT)
-│   └── rdna4_kernels/                        # Drop-in PyTorch/Diffusers engine (Linear, VAE, SageAttn, Qwen-Image 2.1)
+│   ├── eval_qwen_image_21_turbo.py           # Real-weights 1024x1024 PSNR/SSIM/SQNR eval (BF16 vs DeepFP8+Sage vs NVFP4)
+│   ├── bench_inkling2_e2e.py                 # Cold-L3 48-logical-layer Inkling-2-Mini 26.4B PyTorch E2E benchmark (M=1/4/8)
+│   └── rdna4_kernels/                        # Drop-in PyTorch/Diffusers engine (Linear, VAE, SageAttn, Qwen-Image 2.1, Inkling-2)
 ├── benchmarks/
 │   ├── bench_all_fusions.cpp                 # Verification + Fused-vs-Unfused benchmarks for L01–L06 (18 tests)
 │   ├── bench_advanced_fusions.cpp            # Verification + Fused-vs-Unfused benchmarks for L07–L11 (13 tests)
@@ -76,7 +78,7 @@ rdna4_kernels/
 
 ## Silicon-Verified Benchmarks (AMD Radeon RX 9060 XT 16 GB, `gfx1200`, ROCm 7.2)
 
-- **Compiler verification:** `307 / 307` C++ benchmark kernels + `164 / 164` PyTorch `_rdna4_ops` HIP kernels = **`471 / 471` kernels with `0` VGPR spills** (`ScratchSize [bytes/lane]: 0`) via `-Rpass-analysis=kernel-resource-usage`.
+- **Compiler verification:** `313 / 313` C++ benchmark kernels + `185 / 185` PyTorch `_rdna4_ops` HIP kernels = **`498 / 498` kernels with `0` VGPR spills** (`ScratchSize [bytes/lane]: 0`) via `-Rpass-analysis=kernel-resource-usage`.
 - **Correctness verification:** **`44 / 44` fusion/attention/GEMV/VAE tests PASS** + **`152 / 152` base GEMM tests PASS** across 38 shapes.
 
 ### 1. Fused vs Unfused Performance (Levels 01 – 11)
@@ -217,19 +219,20 @@ rdna4_kernels/
 | **DiT `1024×1024` (8L Exact Lossless Pure-HIP)** | `440.1 ms` (BF16+AOTriton) | **`221.0 ms`** *(PerCh AdaLN + Zero-Copy L13 + L12-FP8)* | **`1.99×`** | **`Cos 0.99999`** (`0` PyTorch compute ops!) |
 | **DiT `1024×1024` (16L, NVFP4 Ultra-Low VRAM)** | `873.4 ms` (BF16+AOTriton, `7.25 GB`) | **`790.1 ms`** *(NVFP4 H128 + L12 Sage)* | **`1.11×`** | **`2.18 GB` (`3.33×` less!)**, `Cos 0.99993` |
 | **DiT `1024×1024` (REAL Full 32L 7B — 40-Step Base)** | ~`1747 ms` *(OOM w/ act+VAE in 16 GB)* | **`883.8 ms/step`** *(40 steps + VAE = **36.2 s**!)* | **`1.98×` / `32.8×`** | **`7.27 GB` model / `12.44 GB` peak** (`3.6 GB` spare!) |
-| **DiT `1024×1024` (`Qwen-Image-2.1-Turbo` 8-Step, REAL WEIGHTS)** | `61.3 s` *(BF16 offload)* / `~233 s` *(default)* | **`8.57 s TOTAL`** *(DiT `7.55 s` + VAE `1.02 s`)* | **`7.1×`–`27×`** | **`36.84 dB PSNR` / `0.9863 SSIM`**, `Peak 13.0 GB` |
-| **DiT `1024×1024` (`Qwen-Image-2.1-Turbo` NVFP4 `4/6`, REAL WEIGHTS)** | `61.3 s` *(BF16 offload)* | **`12.98 s` DiT + `0.93 s` VAE** | **`4.4×`** | **`4.86 GB` model / `5.53 GB` peak**, `25.95 dB / 0.911 SSIM` (`Cos 0.972`) |
-| **VAE `1024×1024` (REAL WEIGHTS vs Exact FP32 VAE)** | `1127 ms` BF16 (`54.13 dB`) / `1121 ms` FP16 (`63.06 dB`) | **`885.1 ms`** *(FP16 + 62× L16b RMSNorm+SiLU)* | **`1.28×`** vs FP16 | **`63.19 dB PSNR` / `0.99989 SSIM`** *(+9.1 dB vs BF16!)* |
+| **DiT `1024×1024` (`Qwen-Image-2.1-Turbo` 8-Step, REAL PROMPT + WEIGHTS)** | `51.6 s` DiT + `43.9 s` FP32 VAE (`95.5 s`) | **`8.58 s TOTAL`** *(DiT `7.58 s` + VAE `1.00 s`)* | **`11.1×`** | **`27.92 dB PSNR` / `0.9634 SSIM`** (`Latent Cos 0.9968`), `Peak 13.0 GB` |
+| **DiT `1024×1024` (`Qwen-Image-2.1-Turbo` Fused Per-Token NVFP4 `4/6` H128)** | `51.6 s` DiT + `43.9 s` FP32 VAE (`95.5 s`) | **`11.98 s` DiT + `0.93 s` VAE** | **`7.4×`** | **`4.74 GB` model**, **`16.26 dB` Latent SQNR** (`Cos 0.9881`), `0.8824 SSIM` |
+| **VAE `1024×1024` (REAL PHOTO LATENT vs Exact FP32 VAE)** | `1127 ms` BF16 (`54.18 dB`) / `1121 ms` FP16 (`63.07 dB`) | **`889.3 ms`** *(FP16 + 62× L16b RMSNorm+SiLU)* | **`1.28×`** vs FP16 | **`63.12 dB PSNR` / `0.99976 SSIM`** *(+8.94 dB vs BF16!)* |
 | **DiT `1024×1024` (40-Step Base + `AdaLNCache`)** | ~`71.0 s` (40 steps+VAE AOTriton) | **`30.3 ms`** cache hit → **`17.5–20.9 s`** *(40 steps+VAE)* | **`3.5×–4.2×`** vs AOTriton | Opt-in First-Block / AdaLN Residual Cache |
 
-### 11. L17 Native `Inkling-2-Mini` (26.4B / 3.4B Active, 3× Looped MoE) NVFP4 (`4/6`) & MXFP8 (`ue8m0`) Decode (`0` Spills, `OCC=16`)
+### 11. L17 / L17b Native `Inkling-2-Mini` (26.4B / 3.4B Active, 3× Looped MoE) NVFP4 (`4/6` Per-Token) & MXFP8 (`ue8m0`) Decode (`0` Spills, `OCC=16`)
 
-*(Exact `thinkingmachines/Inkling-2-Mini` shape: `hidden=2304`, `inter=1152`, `E=128` experts, `Top-8` active; 44 NVFP4 + 4 MXFP8 = 48 logical layer visits per token!)*
+*(Exact `thinkingmachines/Inkling-2-Mini` shape: `hidden=2304`, `inter=1152`, `E=128` experts, `Top-8` active; 24 physical layers -> 48 logical visits = 44 NVFP4 + 4 MXFP8 + 48 GQA 24:8 Attn. Benchmarked Cold-L3 in PyTorch via `python/bench_inkling2_e2e.py`!)*
 
-| MoE Kernel (`17_inkling2_moe_nvfp4_mxfp8.hpp`) | `M=1` Latency | Eff. GDDR6 BW | Accuracy (2-Stage SwiGLU→Down) | **Full 48-Layer 26.4B MoE Ceiling** |
-|---|---:|---:|---:|---:|
-| **NVFP4 (`1×16` Four-Over-Six) Top-8 MoE Layer** | **`0.135 ms`** | **`264.8 GB/s`** *(83% peak)* | `SQNR 13.06 dB` (`Cos 0.9763`) | **`6.88 ms/tok` = `145 tok/s`!** |
-| **MXFP8 (`1×32` `ue8m0`) Top-8 MoE Layer** | **`0.231 ms`** | **`284.2 GB/s`** *(89% peak!)* | `SQNR 23.98 dB` (`Cos 0.9980`) | *(4× MXFP8 + 44× NVFP4 combined)* |
+| Mode (`17_inkling2_moe_nvfp4_mxfp8.hpp` + `inkling2.py`) | Cold NVFP4 MoE | Cold MXFP8 MoE | GQA 24:8 AttnProj | **48L MoE-Only** | **Full 48L Backbone (MoE+Attn)** |
+|---|---:|---:|---:|---:|---:|
+| **`M=1` Direct Autoregressive (`L17`, 0 atomics)** | **`0.140 ms`** (`256 GB/s`) | **`0.223 ms`** (`295 GB/s`) | `0.056 ms` | **`7.07 ms` (`141.4 tok/s`)** | **`9.77 ms` (`102.3 tok/s`)** |
+| **`M=4` DSpark MTP Speculative (`L17b` Grouped)** | **`0.341 ms`** *(17/32 uniq)* | **`0.525 ms`** | `0.087 ms` | **`17.11 ms` (`233.8 tok/s`)** | **`21.29 ms` (`187.9 tok/s`)** |
+| **`M=8` Batched Speculative (`L17b` Grouped)** | **`0.647 ms`** *(32/64 uniq)* | **`0.997 ms`** | `0.119 ms` | **`32.47 ms` (`246.4 tok/s`)** | **`38.19 ms` (`209.5 tok/s`)** |
 
 ---
 

@@ -84,10 +84,9 @@ class RDNA4NVFP4Linear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_shape = x.shape[:-1]
         x_bf16 = x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16)
-        # Zero-CPU-sync activation global_scale (covers [0.0015 .. 42.0] cleanly inside E4M3!)
-        a_gs = 1.0 / 64.0
-        x_fp4, x_sc = _ops.quantize_nvfp4(x_bf16, a_gs, self.had_size)
-        out = _ops.gemm_nvfp4(x_fp4, x_sc, self.weight_fp4, self.weight_scale, self.bias, a_gs * self.w_gscale)
+        # Zero-CPU-sync per-token activation scaling (exact Inkling-2-Mini "per_token" + "4/6" spec!)
+        x_fp4, x_sc, x_tok = _ops.quantize_nvfp4_pertoken(x_bf16, self.had_size)
+        out = _ops.gemm_nvfp4(x_fp4, x_sc, self.weight_fp4, self.weight_scale, self.bias, self.w_gscale, x_tok)
         out = out.view(*orig_shape, self.out_features)
         return out if x.dtype == torch.bfloat16 else out.to(x.dtype)
 

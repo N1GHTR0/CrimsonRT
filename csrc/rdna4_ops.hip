@@ -97,6 +97,76 @@ std::tuple<torch::Tensor, torch::Tensor> quantize_nvfp4(
     return std::make_tuple(X_fp4, scaleX);
 }
 
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> quantize_nvfp4_pertoken(
+    torch::Tensor X, int had_size) {
+    TORCH_CHECK(X.is_cuda() && X.scalar_type() == torch::kBFloat16, "X must be CUDA BF16");
+    auto Xc = X.contiguous();
+    int K = (int)Xc.size(-1);
+    int M = (int)(Xc.numel() / K);
+    TORCH_CHECK(K % 128 == 0, "K must be divisible by 128");
+    auto opts_u8  = torch::TensorOptions().dtype(torch::kUInt8).device(X.device());
+    auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(X.device());
+    auto X_fp4    = torch::empty({M, K / 2}, opts_u8);
+    auto scaleX   = torch::empty({M, K / 16}, opts_u8);
+    auto scaleTok = torch::empty({M}, opts_f32);
+    rdna4::quantize_nvfp4_pertoken_1x16(bf16_ptr(Xc), u8_mut_ptr(X_fp4), u8_mut_ptr(scaleX),
+                                        f32_mut_ptr(scaleTok), M, K, had_size, cur_stream());
+    return std::make_tuple(X_fp4, scaleX, scaleTok);
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> swiglu_quant_nvfp4_pertoken_op(
+    torch::Tensor GU, int had_size, int act_id) {
+    TORCH_CHECK(GU.is_cuda() && GU.scalar_type() == torch::kBFloat16, "GU must be CUDA BF16");
+    auto GUc = GU.contiguous();
+    int twoN = (int)GUc.size(-1);
+    int N = twoN / 2;
+    int M = (int)(GUc.numel() / twoN);
+    TORCH_CHECK((twoN % 256) == 0, "2*N must be divisible by 256");
+    auto opts_u8  = torch::TensorOptions().dtype(torch::kUInt8).device(GU.device());
+    auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(GU.device());
+    auto H_fp4    = torch::empty({M, N / 2}, opts_u8);
+    auto scaleH   = torch::empty({M, N / 16}, opts_u8);
+    auto scaleTok = torch::empty({M}, opts_f32);
+    rdna4::swiglu_quant_nvfp4_pertoken(bf16_ptr(GUc), u8_mut_ptr(H_fp4), u8_mut_ptr(scaleH),
+                                       f32_mut_ptr(scaleTok), M, N, had_size, act_id, cur_stream());
+    return std::make_tuple(H_fp4, scaleH, scaleTok);
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> adaln_quant_nvfp4_pertoken_op(
+    torch::Tensor H, torch::Tensor mod_sc,
+    std::optional<torch::Tensor> delta_opt,
+    std::optional<torch::Tensor> gate_opt,
+    double eps, int had_size) {
+    auto Hc = H.contiguous();
+    auto sc = mod_sc.contiguous();
+    int K = (int)Hc.size(-1);
+    int M = (int)(Hc.numel() / K);
+    TORCH_CHECK(K == 4096, "adaln_quant_nvfp4_pertoken supports K=4096");
+    bool has_res = (delta_opt.has_value() && delta_opt->defined() && gate_opt.has_value() && gate_opt->defined());
+    bool per_tok = (sc.numel() == (int64_t)M * K);
+    auto opts_u8  = torch::TensorOptions().dtype(torch::kUInt8).device(H.device());
+    auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(H.device());
+    auto X_fp4    = torch::empty({M, K / 2}, opts_u8);
+    auto scaleX   = torch::empty({M, K / 16}, opts_u8);
+    auto scaleTok = torch::empty({M}, opts_f32);
+    auto H_out    = has_res ? torch::empty_like(Hc) : Hc;
+    torch::Tensor dc, gc;
+    const uint16_t* dp = nullptr;
+    const uint16_t* gp = nullptr;
+    if (has_res) {
+        dc = delta_opt->contiguous();
+        gc = gate_opt->contiguous();
+        if (per_tok && gc.numel() != (int64_t)M * K) gc = gc.expand_as(Hc).contiguous();
+        dp = bf16_ptr(dc);
+        gp = bf16_ptr(gc);
+    }
+    rdna4::adaln_quant_nvfp4_pertoken(
+        bf16_ptr(Hc), has_res ? bf16_mut_ptr(H_out) : nullptr, dp, gp, bf16_ptr(sc),
+        u8_mut_ptr(X_fp4), u8_mut_ptr(scaleX), f32_mut_ptr(scaleTok),
+        M, K, (float)eps, has_res, per_tok, had_size, cur_stream());
+    return std::make_tuple(H_out, X_fp4, scaleX, scaleTok);
+}
+
 void fwht_inplace(torch::Tensor X, int had_size) {
     TORCH_CHECK(X.is_cuda() && X.is_contiguous() && X.scalar_type() == torch::kBFloat16, "X must be contiguous CUDA BF16");
     int K = (int)X.size(-1);
@@ -267,24 +337,24 @@ torch::Tensor gemm_nvfp4_op(
     torch::Tensor A_fp4, torch::Tensor scaleA,
     torch::Tensor W_fp4, torch::Tensor scaleW,
     std::optional<torch::Tensor> bias_opt,
-    double global_scale) {
+    double global_scale,
+    std::optional<torch::Tensor> scaleA_tok_opt) {
     auto Ac = A_fp4.contiguous(), sAc = scaleA.contiguous();
     auto Wc = W_fp4.contiguous(), sWc = scaleW.contiguous();
     int M = (int)Ac.size(0), K = (int)Ac.size(1) * 2, N = (int)Wc.size(0);
     auto opts_bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(A_fp4.device());
     auto C = torch::empty({M, N}, opts_bf16);
     hipStream_t st = cur_stream();
-    torch::Tensor bc;
+    torch::Tensor bc, stc;
     const uint16_t* bp = nullptr;
+    const float* sTokp = nullptr;
     if (bias_opt.has_value() && bias_opt->defined()) { bc = bias_opt->contiguous(); bp = bf16_ptr(bc); }
+    if (scaleA_tok_opt.has_value() && scaleA_tok_opt->defined()) { stc = scaleA_tok_opt->contiguous(); sTokp = f32_ptr(stc); }
     if (M <= 8 && (K % 16 == 0)) {
         rdna4::gemv_decode_nvfp4<rdna4::Activation::None, false>(
-            u8_ptr(Ac), u8_ptr(sAc), u8_ptr(Wc), u8_ptr(sWc), bp, nullptr, bf16_mut_ptr(C), M, N, K, (float)global_scale, st);
-    } else if (bp == nullptr) {
-        rocm_gemm::gemm_nvfp4(u8_ptr(Ac), u8_ptr(Wc), u8_ptr(sAc), u8_ptr(sWc), bf16_mut_ptr(C), M, N, K, (float)global_scale, st);
+            u8_ptr(Ac), u8_ptr(sAc), u8_ptr(Wc), u8_ptr(sWc), bp, nullptr, bf16_mut_ptr(C), M, N, K, (float)global_scale, st, sTokp);
     } else {
-        rdna4::gemm_bias_act_nvfp4<rdna4::Activation::None>(
-            u8_ptr(Ac), u8_ptr(Wc), u8_ptr(sAc), u8_ptr(sWc), bp, bf16_mut_ptr(C), M, N, K, (float)global_scale, st);
+        rocm_gemm::gemm_nvfp4(u8_ptr(Ac), u8_ptr(Wc), u8_ptr(sAc), u8_ptr(sWc), bf16_mut_ptr(C), M, N, K, (float)global_scale, st, bp, sTokp);
     }
     return C;
 }
@@ -616,21 +686,64 @@ torch::Tensor moe_decode_nvfp4_op(
     int N = (int)W13_fp4.size(1) / 2;
     auto opts_u8   = torch::TensorOptions().dtype(torch::kUInt8).device(Xc.device());
     auto opts_bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(Xc.device());
+    auto opts_f32  = torch::TensorOptions().dtype(torch::kFloat32).device(Xc.device());
+    auto opts_i32  = torch::TensorOptions().dtype(torch::kInt32).device(Xc.device());
     auto X_fp4 = torch::empty({M, K / 2}, opts_u8);
     auto sX    = torch::empty({M, K / 16}, opts_u8);
+    auto sXtok = torch::empty({M}, opts_f32);
     auto H     = torch::empty({M * TOPK, N}, opts_bf16);
     auto H_fp4 = torch::empty({M * TOPK, N / 2}, opts_u8);
     auto sH    = torch::empty({M * TOPK, N / 16}, opts_u8);
+    auto sHtok = torch::empty({M * TOPK}, opts_f32);
     auto Y     = torch::empty({M, K}, opts_bf16);
     torch::Tensor g13c, g2c;
     const float *p13 = nullptr, *p2 = nullptr;
     if (gs_w13_opt.has_value() && gs_w13_opt->defined()) { g13c = gs_w13_opt->contiguous(); p13 = f32_ptr(g13c); }
     if (gs_w2_opt.has_value()  && gs_w2_opt->defined())  { g2c  = gs_w2_opt->contiguous();  p2  = f32_ptr(g2c); }
     hipStream_t st = cur_stream();
-    rdna4::quantize_nvfp4_1x16(bf16_ptr(Xc), u8_mut_ptr(X_fp4), u8_mut_ptr(sX), M, K, (float)gscale_x, 0, st);
-    rdna4::moe_decode_w13_swiglu_nvfp4(u8_ptr(X_fp4), u8_ptr(sX), ids.data_ptr<int32_t>(), u8_ptr(W13_fp4), u8_ptr(sW13), p13, bf16_mut_ptr(H), M, TOPK, N, K, (float)gscale_x, st);
-    rdna4::quantize_nvfp4_1x16(bf16_ptr(H), u8_mut_ptr(H_fp4), u8_mut_ptr(sH), M * TOPK, N, (float)gscale_h, 0, st);
-    rdna4::moe_decode_w2_accum_nvfp4(u8_ptr(H_fp4), u8_ptr(sH), ids.data_ptr<int32_t>(), f32_ptr(wts), u8_ptr(W2_fp4), u8_ptr(sW2), p2, bf16_mut_ptr(Y), M, TOPK, K, N, (float)gscale_h, st);
+    bool use_pertok = (gscale_x <= 0.0);
+    if (use_pertok) {
+        rdna4::quantize_nvfp4_pertoken_1x16(bf16_ptr(Xc), u8_mut_ptr(X_fp4), u8_mut_ptr(sX), f32_mut_ptr(sXtok), M, K, 0, st);
+    } else {
+        rdna4::quantize_nvfp4_1x16(bf16_ptr(Xc), u8_mut_ptr(X_fp4), u8_mut_ptr(sX), M, K, (float)gscale_x, 0, st);
+    }
+    const float* sx_tok_p = use_pertok ? f32_ptr(sXtok) : nullptr;
+    const float* sh_tok_p = use_pertok ? f32_ptr(sHtok) : nullptr;
+    float gx_eff = use_pertok ? 1.0f : (float)gscale_x;
+    float gh_eff = use_pertok ? 1.0f : (float)gscale_h;
+
+    if (M >= 2 && M <= 8 && M * TOPK <= 128) {
+        int tot = M * TOPK;
+        auto d_num  = torch::empty({1}, opts_i32);
+        auto d_uexp = torch::empty({tot}, opts_i32);
+        auto d_ucnt = torch::empty({tot}, opts_i32);
+        auto d_umk  = torch::empty({tot * 8}, opts_i32);
+        auto Y_f32  = torch::empty({M, K}, opts_f32);
+        rdna4::moe_group_active_experts(ids.data_ptr<int32_t>(), d_num.data_ptr<int32_t>(),
+                                        d_uexp.data_ptr<int32_t>(), d_ucnt.data_ptr<int32_t>(),
+                                        d_umk.data_ptr<int32_t>(), M, TOPK, st);
+        rdna4::moe_spec_w13_swiglu_nvfp4(u8_ptr(X_fp4), u8_ptr(sX), d_num.data_ptr<int32_t>(),
+                                         d_uexp.data_ptr<int32_t>(), d_ucnt.data_ptr<int32_t>(), d_umk.data_ptr<int32_t>(),
+                                         u8_ptr(W13_fp4), u8_ptr(sW13), p13, bf16_mut_ptr(H),
+                                         M, TOPK, N, K, gx_eff, st, sx_tok_p);
+        if (use_pertok) {
+            rdna4::quantize_nvfp4_pertoken_1x16(bf16_ptr(H), u8_mut_ptr(H_fp4), u8_mut_ptr(sH), f32_mut_ptr(sHtok), tot, N, 0, st);
+        } else {
+            rdna4::quantize_nvfp4_1x16(bf16_ptr(H), u8_mut_ptr(H_fp4), u8_mut_ptr(sH), tot, N, (float)gscale_h, 0, st);
+        }
+        rdna4::moe_spec_w2_accum_nvfp4(u8_ptr(H_fp4), u8_ptr(sH), d_num.data_ptr<int32_t>(),
+                                       d_uexp.data_ptr<int32_t>(), d_ucnt.data_ptr<int32_t>(), d_umk.data_ptr<int32_t>(),
+                                       f32_ptr(wts), u8_ptr(W2_fp4), u8_ptr(sW2), p2,
+                                       f32_mut_ptr(Y_f32), bf16_mut_ptr(Y), M, TOPK, K, N, gh_eff, st, sh_tok_p);
+    } else {
+        rdna4::moe_decode_w13_swiglu_nvfp4(u8_ptr(X_fp4), u8_ptr(sX), ids.data_ptr<int32_t>(), u8_ptr(W13_fp4), u8_ptr(sW13), p13, bf16_mut_ptr(H), M, TOPK, N, K, gx_eff, st, sx_tok_p);
+        if (use_pertok) {
+            rdna4::quantize_nvfp4_pertoken_1x16(bf16_ptr(H), u8_mut_ptr(H_fp4), u8_mut_ptr(sH), f32_mut_ptr(sHtok), M * TOPK, N, 0, st);
+        } else {
+            rdna4::quantize_nvfp4_1x16(bf16_ptr(H), u8_mut_ptr(H_fp4), u8_mut_ptr(sH), M * TOPK, N, (float)gscale_h, 0, st);
+        }
+        rdna4::moe_decode_w2_accum_nvfp4(u8_ptr(H_fp4), u8_ptr(sH), ids.data_ptr<int32_t>(), f32_ptr(wts), u8_ptr(W2_fp4), u8_ptr(sW2), p2, bf16_mut_ptr(Y), M, TOPK, K, N, gh_eff, st, sh_tok_p);
+    }
     return Y;
 }
 
@@ -645,6 +758,8 @@ torch::Tensor moe_decode_mxfp8_op(
     int N = (int)W13_fp8.size(1) / 2;
     auto opts_u8   = torch::TensorOptions().dtype(torch::kUInt8).device(Xc.device());
     auto opts_bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(Xc.device());
+    auto opts_f32  = torch::TensorOptions().dtype(torch::kFloat32).device(Xc.device());
+    auto opts_i32  = torch::TensorOptions().dtype(torch::kInt32).device(Xc.device());
     auto X_fp8 = torch::empty({M, K}, opts_u8);
     auto sX    = torch::empty({M, K / 32}, opts_u8);
     auto H     = torch::empty({M * TOPK, N}, opts_bf16);
@@ -653,9 +768,29 @@ torch::Tensor moe_decode_mxfp8_op(
     auto Y     = torch::empty({M, K}, opts_bf16);
     hipStream_t st = cur_stream();
     rdna4::quantize_mxfp8_1x32(bf16_ptr(Xc), u8_mut_ptr(X_fp8), u8_mut_ptr(sX), M, K, st);
-    rdna4::moe_decode_w13_swiglu_mxfp8(u8_ptr(X_fp8), u8_ptr(sX), ids.data_ptr<int32_t>(), u8_ptr(W13_fp8), u8_ptr(sW13), bf16_mut_ptr(H), M, TOPK, N, K, st);
-    rdna4::quantize_mxfp8_1x32(bf16_ptr(H), u8_mut_ptr(H_fp8), u8_mut_ptr(sH), M * TOPK, N, st);
-    rdna4::moe_decode_w2_accum_mxfp8(u8_ptr(H_fp8), u8_ptr(sH), ids.data_ptr<int32_t>(), f32_ptr(wts), u8_ptr(W2_fp8), u8_ptr(sW2), bf16_mut_ptr(Y), M, TOPK, K, N, st);
+    if (M >= 2 && M <= 8 && M * TOPK <= 128) {
+        int tot = M * TOPK;
+        auto d_num  = torch::empty({1}, opts_i32);
+        auto d_uexp = torch::empty({tot}, opts_i32);
+        auto d_ucnt = torch::empty({tot}, opts_i32);
+        auto d_umk  = torch::empty({tot * 8}, opts_i32);
+        auto Y_f32  = torch::empty({M, K}, opts_f32);
+        rdna4::moe_group_active_experts(ids.data_ptr<int32_t>(), d_num.data_ptr<int32_t>(),
+                                        d_uexp.data_ptr<int32_t>(), d_ucnt.data_ptr<int32_t>(),
+                                        d_umk.data_ptr<int32_t>(), M, TOPK, st);
+        rdna4::moe_spec_w13_swiglu_mxfp8(u8_ptr(X_fp8), u8_ptr(sX), d_num.data_ptr<int32_t>(),
+                                         d_uexp.data_ptr<int32_t>(), d_ucnt.data_ptr<int32_t>(), d_umk.data_ptr<int32_t>(),
+                                         u8_ptr(W13_fp8), u8_ptr(sW13), bf16_mut_ptr(H), M, TOPK, N, K, st);
+        rdna4::quantize_mxfp8_1x32(bf16_ptr(H), u8_mut_ptr(H_fp8), u8_mut_ptr(sH), tot, N, st);
+        rdna4::moe_spec_w2_accum_mxfp8(u8_ptr(H_fp8), u8_ptr(sH), d_num.data_ptr<int32_t>(),
+                                       d_uexp.data_ptr<int32_t>(), d_ucnt.data_ptr<int32_t>(), d_umk.data_ptr<int32_t>(),
+                                       f32_ptr(wts), u8_ptr(W2_fp8), u8_ptr(sW2),
+                                       f32_mut_ptr(Y_f32), bf16_mut_ptr(Y), M, TOPK, K, N, st);
+    } else {
+        rdna4::moe_decode_w13_swiglu_mxfp8(u8_ptr(X_fp8), u8_ptr(sX), ids.data_ptr<int32_t>(), u8_ptr(W13_fp8), u8_ptr(sW13), bf16_mut_ptr(H), M, TOPK, N, K, st);
+        rdna4::quantize_mxfp8_1x32(bf16_ptr(H), u8_mut_ptr(H_fp8), u8_mut_ptr(sH), M * TOPK, N, st);
+        rdna4::moe_decode_w2_accum_mxfp8(u8_ptr(H_fp8), u8_ptr(sH), ids.data_ptr<int32_t>(), f32_ptr(wts), u8_ptr(W2_fp8), u8_ptr(sW2), bf16_mut_ptr(Y), M, TOPK, K, N, st);
+    }
     return Y;
 }
 
@@ -669,6 +804,13 @@ PYBIND11_MODULE(_rdna4_ops, m) {
           py::arg("W"), py::arg("had_size") = 0);
     m.def("quantize_nvfp4", &quantize_nvfp4,
           py::arg("X"), py::arg("global_scale") = 1.0, py::arg("had_size") = 0);
+    m.def("quantize_nvfp4_pertoken", &quantize_nvfp4_pertoken,
+          py::arg("X"), py::arg("had_size") = 128);
+    m.def("swiglu_quant_nvfp4_pertoken", &swiglu_quant_nvfp4_pertoken_op,
+          py::arg("GU"), py::arg("had_size") = 128, py::arg("act_id") = 1);
+    m.def("adaln_quant_nvfp4_pertoken", &adaln_quant_nvfp4_pertoken_op,
+          py::arg("H"), py::arg("mod_sc"), py::arg("delta") = py::none(),
+          py::arg("gate") = py::none(), py::arg("eps") = 1e-6, py::arg("had_size") = 128);
     m.def("fwht_inplace", &fwht_inplace,
           py::arg("X"), py::arg("had_size") = 128);
     m.def("swiglu_quant_deepgemm_fp8", &swiglu_quant_deepgemm_fp8,
@@ -692,7 +834,8 @@ PYBIND11_MODULE(_rdna4_ops, m) {
           py::arg("Wu_fp8"), py::arg("scaleWu"), py::arg("had_size") = 0, py::arg("act_id") = 1);
     m.def("gemm_nvfp4", &gemm_nvfp4_op,
           py::arg("A_fp4"), py::arg("scaleA"), py::arg("W_fp4"), py::arg("scaleW"),
-          py::arg("bias") = py::none(), py::arg("global_scale") = 1.0);
+          py::arg("bias") = py::none(), py::arg("global_scale") = 1.0,
+          py::arg("scaleA_tok") = py::none());
 
     m.def("flash_attention_bf16", &flash_attention_bf16_op,
           py::arg("Q"), py::arg("K"), py::arg("V"),
@@ -738,7 +881,7 @@ PYBIND11_MODULE(_rdna4_ops, m) {
           py::arg("X_bf16"), py::arg("topk_ids"), py::arg("topk_weights"),
           py::arg("W13_fp4"), py::arg("sW13"), py::arg("gs_w13") = py::none(),
           py::arg("W2_fp4"), py::arg("sW2"), py::arg("gs_w2") = py::none(),
-          py::arg("gscale_x") = 1.0 / 64.0, py::arg("gscale_h") = 1.0 / 64.0);
+          py::arg("gscale_x") = 0.0, py::arg("gscale_h") = 0.0);
     m.def("moe_decode_mxfp8", &moe_decode_mxfp8_op,
           py::arg("X_bf16"), py::arg("topk_ids"), py::arg("topk_weights"),
           py::arg("W13_fp8"), py::arg("sW13"), py::arg("W2_fp8"), py::arg("sW2"));

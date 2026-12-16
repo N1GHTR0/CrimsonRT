@@ -10,6 +10,8 @@ from .vae import RDNA4GroupNorm, RDNA4SpatialRMSNorm, patch_vae_fp16_rdna4
 from .attention import rdna4_sdpa, SageAttentionSDPAContext
 from .qwen_image_21 import (
     RDNA4DeepGEMMSwiGLU,
+    RDNA4NVFP4SwiGLU,
+    RDNA4FusedQKVNVFP4,
     RDNA4QwenImage21AttnProcessor,
     RDNA4AdaLNCache,
     set_qwen_image_21_sage_attention,
@@ -20,10 +22,19 @@ from .qwen_image_21 import (
     reset_adaln_cache,
     disable_adaln_cache,
 )
+from .inkling2 import (
+    RDNA4Inkling2NVFP4MoE,
+    RDNA4Inkling2MXFP8MoE,
+    inkling2_logical_layer_schedule,
+    inkling2_vram_footprint_gb,
+)
 
 quantize_act_deepgemm_fp8    = _ops.quantize_act_deepgemm_fp8
 quantize_weight_deepgemm_fp8 = _ops.quantize_weight_deepgemm_fp8
 quantize_nvfp4               = _ops.quantize_nvfp4
+quantize_nvfp4_pertoken      = _ops.quantize_nvfp4_pertoken
+swiglu_quant_nvfp4_pertoken  = _ops.swiglu_quant_nvfp4_pertoken
+adaln_quant_nvfp4_pertoken   = _ops.adaln_quant_nvfp4_pertoken
 fwht_inplace                 = _ops.fwht_inplace
 swiglu_quant_deepgemm_fp8    = _ops.swiglu_quant_deepgemm_fp8
 adaln_quant_deepgemm_fp8     = _ops.adaln_quant_deepgemm_fp8
@@ -48,6 +59,9 @@ __all__ = [
     "quantize_act_deepgemm_fp8",
     "quantize_weight_deepgemm_fp8",
     "quantize_nvfp4",
+    "quantize_nvfp4_pertoken",
+    "swiglu_quant_nvfp4_pertoken",
+    "adaln_quant_nvfp4_pertoken",
     "fwht_inplace",
     "swiglu_quant_deepgemm_fp8",
     "adaln_quant_deepgemm_fp8",
@@ -76,6 +90,8 @@ __all__ = [
     "rdna4_sdpa",
     "SageAttentionSDPAContext",
     "RDNA4DeepGEMMSwiGLU",
+    "RDNA4NVFP4SwiGLU",
+    "RDNA4FusedQKVNVFP4",
     "RDNA4QwenImage21AttnProcessor",
     "RDNA4AdaLNCache",
     "set_qwen_image_21_sage_attention",
@@ -85,4 +101,8 @@ __all__ = [
     "enable_adaln_cache",
     "reset_adaln_cache",
     "disable_adaln_cache",
+    "RDNA4Inkling2NVFP4MoE",
+    "RDNA4Inkling2MXFP8MoE",
+    "inkling2_logical_layer_schedule",
+    "inkling2_vram_footprint_gb",
 ]

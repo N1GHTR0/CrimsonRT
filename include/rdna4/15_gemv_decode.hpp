@@ -222,7 +222,8 @@ void gemv_nvfp4_kernel(const uint8_t* __restrict__ X_fp4,    // [M, K/2] packed 
                        const uint16_t* __restrict__ bias,    // [N] optional
                        const uint16_t* __restrict__ residual,// [M, N] optional
                        uint16_t* __restrict__ Y,             // [M, N] BF16
-                       int M_rt, int N, int K, float global_scale) {
+                       int M_rt, int N, int K, float global_scale,
+                       const float* __restrict__ scaleX_tok = nullptr) {
     int wid  = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int n    = blockIdx.x * 8 + wid;
@@ -259,7 +260,8 @@ void gemv_nvfp4_kernel(const uint8_t* __restrict__ X_fp4,    // [M, K/2] packed 
     float b = bias ? bf16_to_float(bias[n]) : 0.0f;
     #pragma unroll
     for (int m = 0; m < M_FIXED; m++) {
-        float sum = wave32_sum(acc[m]) * global_scale;
+        float rs = global_scale * ((scaleX_tok && m < M_rt) ? scaleX_tok[m] : 1.0f);
+        float sum = wave32_sum(acc[m]) * rs;
         if (lane == 0 && m < M_rt) {
             float out = apply_act<ACT>(sum + b);
             if constexpr (HAS_RES) out += bf16_to_float(residual[(size_t)m * N + n]);
@@ -457,9 +459,10 @@ inline void gemv_decode_nvfp4(const uint8_t* X_fp4, const uint8_t* scaleX,
                               const uint8_t* W_fp4, const uint8_t* scaleW,
                               const uint16_t* bias, const uint16_t* residual,
                               uint16_t* Y, int M, int N, int K,
-                              float global_scale, hipStream_t stream = 0) {
+                              float global_scale, hipStream_t stream = 0,
+                              const float* scaleX_tok = nullptr) {
     int grid = (N + 7) / 8;
-    #define LAUNCH_FP4(MF) detail::gemv_nvfp4_kernel<MF, ACT, HAS_RES><<<grid, 256, 0, stream>>>(X_fp4, scaleX, W_fp4, scaleW, bias, residual, Y, M, N, K, global_scale)
+    #define LAUNCH_FP4(MF) detail::gemv_nvfp4_kernel<MF, ACT, HAS_RES><<<grid, 256, 0, stream>>>(X_fp4, scaleX, W_fp4, scaleW, bias, residual, Y, M, N, K, global_scale, scaleX_tok)
     RDNA4_DISPATCH_GEMV_M(M, LAUNCH_FP4);
     #undef LAUNCH_FP4
 }

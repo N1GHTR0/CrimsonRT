@@ -182,9 +182,10 @@ class RDNA4QwenImage21AttnProcessor:
             return attn.to_out[1](out)
 
         from diffusers.models.transformers.transformer_qwenimage21 import apply_rotary_emb_qwen
-        if hasattr(attn, "rdna4_qkv"):
-            # Fused 1-quant + 1-DeepGEMM QKV (eliminates 2 redundant quantize_act + 2 smaller GEMMs!)
-            q, k, v = attn.rdna4_qkv(hidden_states)
+        if hasattr(attn, "rdna4_qkv") or hasattr(attn, "rdna4_qkv_nvfp4"):
+            # Fused 1-quant + 1-GEMM QKV (eliminates 2 redundant quantize_act + 2 smaller GEMMs!)
+            qkv_mod = attn.rdna4_qkv if hasattr(attn, "rdna4_qkv") else attn.rdna4_qkv_nvfp4
+            q, k, v = qkv_mod(hidden_states)
             seq_len_q = q.shape[1]
             q = q.unflatten(-1, (attn.heads, -1))
             k = k.unflatten(-1, (attn.heads, -1))
@@ -356,6 +357,93 @@ class RDNA4FusedQKVLinear(nn.Module):
         return qkv.split([self.q_dim, self.k_dim, self.v_dim], dim=-1)
 
 
+class RDNA4FusedQKVNVFP4(nn.Module):
+    """Fused QKV NVFP4 (1x16 E2M1 + 4/6 + per-token) projection: 1x quant + 1x V3 71T NVFP4 GEMM!"""
+    def __init__(self, in_features: int, q_dim: int, k_dim: int, v_dim: int, had_size: int = 128):
+        super().__init__()
+        self.in_features = in_features
+        self.q_dim, self.k_dim, self.v_dim = q_dim, k_dim, v_dim
+        self.had_size = had_size
+        self.w_gscale = 1.0
+        tot = q_dim + k_dim + v_dim
+        self.register_buffer("w_fp4", torch.empty((tot, in_features // 2), dtype=torch.uint8))
+        self.register_buffer("w_sc",  torch.empty((tot, in_features // 16), dtype=torch.uint8))
+
+    @classmethod
+    @torch.no_grad()
+    def from_qkv(cls, to_q: nn.Linear, to_k: nn.Linear, to_v: nn.Linear, had_size: int = 128) -> "RDNA4FusedQKVNVFP4":
+        wq = to_q.weight.data.to(device="cuda", dtype=torch.bfloat16)
+        wk = to_k.weight.data.to(device="cuda", dtype=torch.bfloat16)
+        wv = to_v.weight.data.to(device="cuda", dtype=torch.bfloat16)
+        w_cat = torch.cat([wq, wk, wv], dim=0).contiguous()
+        mod = cls(wq.shape[1], wq.shape[0], wk.shape[0], wv.shape[0], had_size=had_size).cuda()
+        w_gs = max(float(w_cat.abs().max().item()) / (6.0 * 256.0), 1e-4)
+        mod.w_gscale = w_gs
+        w4, ws = _ops.quantize_nvfp4(w_cat, w_gs, had_size)
+        mod.w_fp4.copy_(w4); mod.w_sc.copy_(ws)
+        return mod
+
+    def forward_prequant(self, x4: torch.Tensor, xs: torch.Tensor, xtok: torch.Tensor, orig_shape, orig_dtype):
+        qkv = _ops.gemm_nvfp4(x4, xs, self.w_fp4, self.w_sc, None, self.w_gscale, xtok)
+        qkv = qkv.view(*orig_shape, self.q_dim + self.k_dim + self.v_dim)
+        if orig_dtype != torch.bfloat16:
+            qkv = qkv.to(orig_dtype)
+        return qkv.split([self.q_dim, self.k_dim, self.v_dim], dim=-1)
+
+    def forward(self, x: torch.Tensor):
+        orig_shape = x.shape[:-1]
+        xb = x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16)
+        x4, xs, xtok = _ops.quantize_nvfp4_pertoken(xb, self.had_size)
+        return self.forward_prequant(x4, xs, xtok, orig_shape, x.dtype)
+
+
+class RDNA4NVFP4SwiGLU(nn.Module):
+    """Fused QwenImage21SwiGLUFeedForward in NVFP4 (4/6 + per-token + H128):
+       1x quant -> V3 71T Fused Gate+Up [M, 24576, 4096] -> Fused SwiGLU+H128+NVFP4 -> V3 DownProj [M, 4096, 12288]!
+    """
+    def __init__(self, hidden_size: int, mlp_hidden_size: int, had_size: int = 128):
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.mlp_hidden_size = mlp_hidden_size
+        self.had_size = had_size
+        self.wgu_gscale = 1.0
+        self.wo_gscale = 1.0
+        self.register_buffer("wgu_fp4", torch.empty((2 * mlp_hidden_size, hidden_size // 2), dtype=torch.uint8))
+        self.register_buffer("wgu_sc",  torch.empty((2 * mlp_hidden_size, hidden_size // 16), dtype=torch.uint8))
+        self.register_buffer("wo_fp4",  torch.empty((hidden_size, mlp_hidden_size // 2), dtype=torch.uint8))
+        self.register_buffer("wo_sc",   torch.empty((hidden_size, mlp_hidden_size // 16), dtype=torch.uint8))
+
+    @classmethod
+    @torch.no_grad()
+    def from_qwen_mlp(cls, mlp: nn.Module, had_size: int = 128) -> "RDNA4NVFP4SwiGLU":
+        wg = mlp.gate_layer.weight.data.to(device="cuda", dtype=torch.bfloat16)
+        wu = mlp.proj.weight.data.to(device="cuda", dtype=torch.bfloat16)
+        wo = mlp.out.weight.data.to(device="cuda", dtype=torch.bfloat16).contiguous()
+        mlp_h, hid = wg.shape
+        wgu = torch.cat([wg, wu], dim=0).contiguous()
+        mod = cls(hid, mlp_h, had_size=had_size).cuda()
+        mod.wgu_gscale = max(float(wgu.abs().max().item()) / (6.0 * 256.0), 1e-4)
+        mod.wo_gscale  = max(float(wo.abs().max().item()) / (6.0 * 256.0), 1e-4)
+        wgu4, wgus = _ops.quantize_nvfp4(wgu, mod.wgu_gscale, had_size)
+        wo4,  wos  = _ops.quantize_nvfp4(wo,  mod.wo_gscale,  had_size)
+        mod.wgu_fp4.copy_(wgu4); mod.wgu_sc.copy_(wgus)
+        mod.wo_fp4.copy_(wo4);   mod.wo_sc.copy_(wos)
+        return mod
+
+    def forward_prequant(self, x4: torch.Tensor, xs: torch.Tensor, xtok: torch.Tensor, orig_shape) -> torch.Tensor:
+        gu = _ops.gemm_nvfp4(x4, xs, self.wgu_fp4, self.wgu_sc, None, self.wgu_gscale, xtok)
+        h4, hs, htok = _ops.swiglu_quant_nvfp4_pertoken(gu, self.had_size, 1)
+        out = _ops.gemm_nvfp4(h4, hs, self.wo_fp4, self.wo_sc, None, self.wo_gscale, htok)
+        return out.view(*orig_shape, self.hidden_size)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        orig_shape = hidden_states.shape[:-1]
+        x = hidden_states if hidden_states.dtype == torch.bfloat16 else hidden_states.to(torch.bfloat16)
+        x4, xs, xtok = _ops.quantize_nvfp4_pertoken(x, self.had_size)
+        out = self.forward_prequant(x4, xs, xtok, orig_shape)
+        return out if hidden_states.dtype == torch.bfloat16 else out.to(hidden_states.dtype)
+
+
 @torch.no_grad()
 def set_qwen_image_21_sage_attention(
     transformer: nn.Module,
@@ -524,6 +612,84 @@ def optimize_qwen_image_21_transformer(
             skip_modules=("proj_out", "img_in", "time_text_embed", "norm_out", "timestep_embedder"),
         )
     elif mode == "nvfp4":
+        if fuse_swiglu:
+            for name, mod in list(transformer.named_modules()):
+                if type(mod).__name__ == "QwenImage21TransformerBlock":
+                    if hasattr(mod.attn, "to_q") and isinstance(mod.attn.to_q, nn.Linear):
+                        mod.attn.rdna4_qkv_nvfp4 = RDNA4FusedQKVNVFP4.from_qkv(
+                            mod.attn.to_q, mod.attn.to_k, mod.attn.to_v, had_size=had_size
+                        )
+                        del mod.attn.to_q, mod.attn.to_k, mod.attn.to_v
+                    if type(mod.img_mlp).__name__ == "QwenImage21SwiGLUFeedForward":
+                        mod.img_mlp = RDNA4NVFP4SwiGLU.from_qwen_mlp(mod.img_mlp, had_size=had_size)
+                        stats["fused_swiglu"] += 1
+
+                        def _block_fwd_nvfp4(blk, hidden_states, modulation, rotary_emb=None, attention_mask=None,
+                                             target_token_mask=None, layer_cache=None, kv_cache_mode=None,
+                                             cache_write_slice=None, segments=None, key_valid=None):
+                            mod1, mod2 = modulation.chunk(2, dim=-1)
+                            proc = getattr(blk.attn, "processor", None)
+                            K = hidden_states.size(-1)
+                            can_fast = (
+                                proc is not None
+                                and isinstance(proc, RDNA4QwenImage21AttnProcessor)
+                                and hasattr(blk.attn, "rdna4_qkv_nvfp4")
+                                and hidden_states.dim() == 3 and hidden_states.size(0) == 1
+                                and hidden_states.size(1) >= 256 and K == 4096
+                                and hidden_states.dtype == torch.bfloat16
+                                and attention_mask is None and segments is None
+                                and (kv_cache_mode is None or (kv_cache_mode == "cached" and layer_cache is not None))
+                            )
+                            if can_fast:
+                                from diffusers.models.transformers.transformer_qwenimage21 import apply_rotary_emb_qwen
+                                if target_token_mask is None or kv_cache_mode == "cached":
+                                    m0 = modulation[0] if modulation.dim() == 2 else modulation.view(-1, 4 * K)[0]
+                                    s1, g1, s2, g2 = m0.to(torch.bfloat16).chunk(4, dim=-1)
+                                else:
+                                    from diffusers.models.transformers.transformer_qwenimage21 import _select_modulation_rows
+                                    s1_raw, g1_raw = mod1.chunk(2, dim=-1)
+                                    s2_raw, g2_raw = mod2.chunk(2, dim=-1)
+                                    s1 = _select_modulation_rows(s1_raw, target_token_mask).to(torch.bfloat16)
+                                    g1 = _select_modulation_rows(g1_raw, target_token_mask).to(torch.bfloat16)
+                                    s2 = _select_modulation_rows(s2_raw, target_token_mask).to(torch.bfloat16)
+                                    g2 = _select_modulation_rows(g2_raw, target_token_mask).to(torch.bfloat16)
+                                qkv_mod = blk.attn.rdna4_qkv_nvfp4
+                                _, x1_4, x1_s, x1_t = _ops.adaln_quant_nvfp4_pertoken(
+                                    hidden_states, s1, None, None, 1e-6, qkv_mod.had_size
+                                )
+                                q, k, v = qkv_mod.forward_prequant(x1_4, x1_s, x1_t, hidden_states.shape[:-1], torch.bfloat16)
+                                seq_len_q = q.shape[1]
+                                q = blk.attn.norm_q(q.unflatten(-1, (blk.attn.heads, -1)))
+                                k = blk.attn.norm_k(k.unflatten(-1, (blk.attn.heads, -1)))
+                                v = v.unflatten(-1, (blk.attn.heads, -1))
+                                if rotary_emb is not None:
+                                    q = apply_rotary_emb_qwen(q, rotary_emb, use_real=False)
+                                    k = apply_rotary_emb_qwen(k, rotary_emb, use_real=False)
+                                if kv_cache_mode == "cached":
+                                    pk, pv = layer_cache.get()
+                                    k = torch.cat([pk, k], dim=1)
+                                    v = torch.cat([pv, v], dim=1)
+                                attn_out = proc._run_attn(q, k, v, attn_mask=None)[:, :seq_len_q].flatten(2, 3)
+                                attn_out = blk.attn.to_out[1](blk.attn.to_out[0](attn_out))
+                                mlp = blk.img_mlp
+                                hidden_states, x2_4, x2_s, x2_t = _ops.adaln_quant_nvfp4_pertoken(
+                                    hidden_states, s2, attn_out, g1, 1e-6, mlp.had_size
+                                )
+                                mlp_out = mlp.forward_prequant(x2_4, x2_s, x2_t, hidden_states.shape[:-1])
+                                return _ops.gated_residual_add_bf16(hidden_states, mlp_out, g2)
+
+                            img_mod1, img_gate1 = blk._modulate(blk.img_norm1(hidden_states), mod1, target_token_mask)
+                            attn_out = blk.attn(
+                                hidden_states=img_mod1, attention_mask=attention_mask, rotary_emb=rotary_emb,
+                                layer_cache=layer_cache, kv_cache_mode=kv_cache_mode,
+                                cache_write_slice=cache_write_slice, segments=segments, key_valid=key_valid,
+                            )
+                            hidden_states = hidden_states + img_gate1.tanh() * attn_out
+                            img_mod2, img_gate2 = blk._modulate(blk.img_norm2(hidden_states), mod2, target_token_mask)
+                            mlp_out = blk.img_mlp(img_mod2)
+                            return hidden_states + img_gate2.tanh() * mlp_out
+
+                        mod.forward = types.MethodType(_block_fwd_nvfp4, mod)
         stats["quantized_linear"] = quantize_model_nvfp4(
             transformer, had_size=had_size, min_dim=512,
             skip_modules=("proj_out", "img_in", "time_text_embed", "norm_out", "timestep_embedder"),

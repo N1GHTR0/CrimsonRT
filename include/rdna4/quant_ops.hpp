@@ -113,34 +113,14 @@ void quantize_weight_128x128_fp8_kernel(const uint16_t* __restrict__ W,
     }
 }
 
-// 1 Wave32 = 1 row x 128 cols -> 8 micro-blocks of 16 cols (4 adjacent lanes = 1x16 NVFP4 block!)
-template <int HAD_SIZE>
-__global__ __launch_bounds__(256, 4)
-void quantize_nvfp4_1x16_kernel(const uint16_t* __restrict__ X,
-                                uint8_t* __restrict__ X_fp4,   // [M, K/2]
-                                uint8_t* __restrict__ scaleX,  // [M, K/16] E4M3
-                                int M, int K, float global_scale) {
-    int wid  = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    int kb   = blockIdx.x;
-    int m    = blockIdx.y * 8 + wid;
-    if (m >= M) return;
-
-    int k0 = kb * 128 + lane * 4;
-    uint64_t x4 = *reinterpret_cast<const uint64_t*>(X + (size_t)m * K + k0);
-    uint16_t xv[4]; __builtin_memcpy(xv, &x4, 8);
-    float v[4];
-    #pragma unroll
-    for (int i = 0; i < 4; i++) v[i] = bf16_to_float(xv[i]);
-
-    if constexpr (HAD_SIZE > 0) wave32_fwht_4f<HAD_SIZE>(v, lane);
-
+// Shared Four-Over-Six (4/6) MAE-optimal E2M1 + E4M3 micro-block quantizer for 4 lanes = 16 elems
+__device__ __forceinline__ void quant_nvfp4_4over6_4f(
+    const float v[4], float global_scale, int lane,
+    uint8_t* dst_fp4_row, uint8_t* dst_sc_row, int k0) {
     float lamax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
     float amax16 = fmaxf(lamax, __shfl_xor(lamax, 1));
     amax16 = fmaxf(amax16, __shfl_xor(amax16, 2));
 
-    // Four-Over-Six (4/6) MAE-optimal adaptive micro-block scaling (exact Inkling-2-Mini NVFP4 rule!):
-    // Compares E2M1 quantization MAE with max=6.0 vs max=4.0 across the 16-element micro-block (4 lanes).
     uint8_t sc6 = f32_to_e4m3_rn(fmaxf(amax16 / (6.0f * global_scale), 1e-6f));
     float eff6  = fmaxf(e4m3_to_f32(sc6) * global_scale, 1e-12f);
     float inv6  = 1.0f / eff6;
@@ -174,9 +154,324 @@ void quantize_nvfp4_1x16_kernel(const uint16_t* __restrict__ X,
     uint8_t n2 = use4 ? n4[2] : n6[2];
     uint8_t n3 = use4 ? n4[3] : n6[3];
     uint16_t packed = (uint16_t)((n0 | (n1 << 4)) | ((uint16_t)(n2 | (n3 << 4)) << 8));
-    *reinterpret_cast<uint16_t*>(X_fp4 + (size_t)m * (K >> 1) + (k0 >> 1)) = packed;
+    *reinterpret_cast<uint16_t*>(dst_fp4_row + (k0 >> 1)) = packed;
     if ((lane & 3) == 0) {
-        scaleX[(size_t)m * (K >> 4) + (k0 >> 4)] = sc_e4m3;
+        dst_sc_row[k0 >> 4] = sc_e4m3;
+    }
+}
+
+// 1 Wave32 = 1 row x 128 cols -> 8 micro-blocks of 16 cols (4 adjacent lanes = 1x16 NVFP4 block!)
+template <int HAD_SIZE>
+__global__ __launch_bounds__(256, 4)
+void quantize_nvfp4_1x16_kernel(const uint16_t* __restrict__ X,
+                                uint8_t* __restrict__ X_fp4,   // [M, K/2]
+                                uint8_t* __restrict__ scaleX,  // [M, K/16] E4M3
+                                int M, int K, float global_scale) {
+    int wid  = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int kb   = blockIdx.x;
+    int m    = blockIdx.y * 8 + wid;
+    if (m >= M) return;
+
+    int k0 = kb * 128 + lane * 4;
+    uint64_t x4 = *reinterpret_cast<const uint64_t*>(X + (size_t)m * K + k0);
+    uint16_t xv[4]; __builtin_memcpy(xv, &x4, 8);
+    float v[4];
+    #pragma unroll
+    for (int i = 0; i < 4; i++) v[i] = bf16_to_float(xv[i]);
+
+    if constexpr (HAD_SIZE > 0) wave32_fwht_4f<HAD_SIZE>(v, lane);
+
+    quant_nvfp4_4over6_4f(v, global_scale, lane,
+                          X_fp4 + (size_t)m * (K >> 1),
+                          scaleX + (size_t)m * (K >> 4), k0);
+}
+
+// Per-Token NVFP4 Quantizer (exact Inkling-2-Mini "amax_type": "per_token" + "fouroversix_mae"!):
+//   1 CTA (256 threads = 8 waves) per row m.
+//   - Register-cached single-pass for K <= 4096 (0 extra DRAM reads, 0 spills!)
+//   - 2-pass L2/L3-cached for K > 4096 (e.g., K = 12288)
+template <int HAD_SIZE, bool REG_CACHE>
+__global__ __launch_bounds__(256, 4)
+void quantize_nvfp4_pertoken_1x16_kernel(
+    const uint16_t* __restrict__ X,        // [M, K] BF16
+    uint8_t*        __restrict__ X_fp4,    // [M, K/2]
+    uint8_t*        __restrict__ scaleX,   // [M, K/16] E4M3
+    float*          __restrict__ scaleTok, // [M] FP32 per-token global scale
+    int M, int K) {
+    __shared__ float sMax[8];
+    int m = blockIdx.x;
+    if (m >= M) return;
+    int wid  = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int num_kb = K >> 7; // K / 128
+    size_t row_off = (size_t)m * K;
+    uint8_t* dst_fp4 = X_fp4  + (size_t)m * (K >> 1);
+    uint8_t* dst_sc  = scaleX + (size_t)m * (K >> 4);
+
+    if constexpr (REG_CACHE) {
+        float reg[4][4];
+        float lmax = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int kb = wid + c * 8;
+            if (kb < num_kb) {
+                int k0 = kb * 128 + lane * 4;
+                uint64_t x4 = *reinterpret_cast<const uint64_t*>(X + row_off + k0);
+                uint16_t xv[4]; __builtin_memcpy(xv, &x4, 8);
+                #pragma unroll
+                for (int i = 0; i < 4; i++) reg[c][i] = bf16_to_float(xv[i]);
+                if constexpr (HAD_SIZE > 0) wave32_fwht_4f<HAD_SIZE>(reg[c], lane);
+                float cm = fmaxf(fmaxf(fabsf(reg[c][0]), fabsf(reg[c][1])),
+                                 fmaxf(fabsf(reg[c][2]), fabsf(reg[c][3])));
+                lmax = fmaxf(lmax, cm);
+            }
+        }
+        float wmax = wave32_max(lmax);
+        if (lane == 0) sMax[wid] = wmax;
+        __syncthreads();
+        if (wid == 0) {
+            float t = (lane < 8) ? sMax[lane] : 0.0f;
+            t = wave32_max(t);
+            if (lane == 0) sMax[0] = fmaxf(t / (6.0f * 256.0f), 1e-6f);
+        }
+        __syncthreads();
+        float tok_gs = sMax[0];
+        if (threadIdx.x == 0) scaleTok[m] = tok_gs;
+
+        #pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int kb = wid + c * 8;
+            if (kb < num_kb) {
+                quant_nvfp4_4over6_4f(reg[c], tok_gs, lane, dst_fp4, dst_sc, kb * 128 + lane * 4);
+            }
+        }
+    } else {
+        float lmax = 0.0f;
+        for (int kb = wid; kb < num_kb; kb += 8) {
+            int k0 = kb * 128 + lane * 4;
+            uint64_t x4 = *reinterpret_cast<const uint64_t*>(X + row_off + k0);
+            uint16_t xv[4]; __builtin_memcpy(xv, &x4, 8);
+            float v[4];
+            #pragma unroll
+            for (int i = 0; i < 4; i++) v[i] = bf16_to_float(xv[i]);
+            if constexpr (HAD_SIZE > 0) wave32_fwht_4f<HAD_SIZE>(v, lane);
+            float cm = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+            lmax = fmaxf(lmax, cm);
+        }
+        float wmax = wave32_max(lmax);
+        if (lane == 0) sMax[wid] = wmax;
+        __syncthreads();
+        if (wid == 0) {
+            float t = (lane < 8) ? sMax[lane] : 0.0f;
+            t = wave32_max(t);
+            if (lane == 0) sMax[0] = fmaxf(t / (6.0f * 256.0f), 1e-6f);
+        }
+        __syncthreads();
+        float tok_gs = sMax[0];
+        if (threadIdx.x == 0) scaleTok[m] = tok_gs;
+
+        for (int kb = wid; kb < num_kb; kb += 8) {
+            int k0 = kb * 128 + lane * 4;
+            uint64_t x4 = *reinterpret_cast<const uint64_t*>(X + row_off + k0);
+            uint16_t xv[4]; __builtin_memcpy(xv, &x4, 8);
+            float v[4];
+            #pragma unroll
+            for (int i = 0; i < 4; i++) v[i] = bf16_to_float(xv[i]);
+            if constexpr (HAD_SIZE > 0) wave32_fwht_4f<HAD_SIZE>(v, lane);
+            quant_nvfp4_4over6_4f(v, tok_gs, lane, dst_fp4, dst_sc, k0);
+        }
+    }
+}
+
+// Fused SwiGLU + FWHT Hadamard + Per-Token Four-Over-Six NVFP4 Quant!
+// Reads GU [M, 2*N] BF16 -> H_fp4 [M, N/2], scaleH [M, N/16], scaleTok [M] FP32.
+template <int ACT_ID, int HAD_SIZE>
+__global__ __launch_bounds__(256, 4)
+void swiglu_quant_nvfp4_pertoken_kernel(
+    const uint16_t* __restrict__ GU,       // [M, 2*N] BF16
+    uint8_t*        __restrict__ H_fp4,    // [M, N/2]
+    uint8_t*        __restrict__ scaleH,   // [M, N/16] E4M3
+    float*          __restrict__ scaleTok, // [M] FP32
+    int M, int N) {
+    __shared__ float sMax[8];
+    int m = blockIdx.x;
+    if (m >= M) return;
+    int wid  = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int num_nb = N >> 7; // N / 128
+    size_t row_off = (size_t)m * (2 * N);
+    uint8_t* dst_fp4 = H_fp4  + (size_t)m * (N >> 1);
+    uint8_t* dst_sc  = scaleH + (size_t)m * (N >> 4);
+
+    auto load_act = [&](int col, float v[4]) {
+        uint64_t g4 = *reinterpret_cast<const uint64_t*>(GU + row_off + col);
+        uint64_t u4 = *reinterpret_cast<const uint64_t*>(GU + row_off + N + col);
+        uint16_t gv[4], uv[4];
+        __builtin_memcpy(gv, &g4, 8);
+        __builtin_memcpy(uv, &u4, 8);
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            float gf = bf16_to_float(gv[i]);
+            float uf = bf16_to_float(uv[i]);
+            if constexpr (ACT_ID == 2) {
+                float x3 = gf * gf * gf;
+                v[i] = 0.5f * gf * (1.0f + tanhf(0.7978845608f * (gf + 0.044715f * x3))) * uf;
+            } else {
+                v[i] = (gf / (1.0f + expf(-gf))) * uf;
+            }
+        }
+        if constexpr (HAD_SIZE > 0) wave32_fwht_4f<HAD_SIZE>(v, lane);
+    };
+
+    float lmax = 0.0f;
+    for (int nb = wid; nb < num_nb; nb += 8) {
+        float v[4];
+        load_act(nb * 128 + lane * 4, v);
+        float cm = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+        lmax = fmaxf(lmax, cm);
+    }
+    float wmax = wave32_max(lmax);
+    if (lane == 0) sMax[wid] = wmax;
+    __syncthreads();
+    if (wid == 0) {
+        float t = (lane < 8) ? sMax[lane] : 0.0f;
+        t = wave32_max(t);
+        if (lane == 0) sMax[0] = fmaxf(t / (6.0f * 256.0f), 1e-6f);
+    }
+    __syncthreads();
+    float tok_gs = sMax[0];
+    if (threadIdx.x == 0) scaleTok[m] = tok_gs;
+
+    for (int nb = wid; nb < num_nb; nb += 8) {
+        int col = nb * 128 + lane * 4;
+        float v[4];
+        load_act(col, v);
+        quant_nvfp4_4over6_4f(v, tok_gs, lane, dst_fp4, dst_sc, col);
+    }
+}
+
+// Fused Zero-Spill AdaLN LayerNorm + Optional Gated Residual + H128 + Per-Token Four-Over-Six NVFP4 Quant!
+// Single-pass register-cached for K = 3072 / 4096 (0 spills, 64B LDS, OCC=16!)
+template <bool HAS_RES, bool PER_TOKEN_MOD, int CHUNKS_PER_WAVE, int HAD_SIZE>
+__global__ __launch_bounds__(256, 4)
+void adaln_quant_nvfp4_pertoken_reg_kernel(
+    const uint16_t* __restrict__ H,
+    uint16_t*       __restrict__ H_out,
+    const uint16_t* __restrict__ delta,
+    const uint16_t* __restrict__ gate,
+    const uint16_t* __restrict__ mod_sc,
+    uint8_t*        __restrict__ X_fp4,
+    uint8_t*        __restrict__ scaleX,
+    float*          __restrict__ scaleTok,
+    int M, int K, float eps) {
+    __shared__ float sRed[8];
+    int m = blockIdx.x;
+    if (m >= M) return;
+    int wid  = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+
+    float reg[CHUNKS_PER_WAVE][4];
+    float lsum = 0.0f;
+    size_t row_off = (size_t)m * K;
+
+    #pragma unroll
+    for (int c = 0; c < CHUNKS_PER_WAVE; c++) {
+        int kb  = wid + c * 8;
+        int col = kb * 128 + lane * 4;
+        uint64_t h4 = *reinterpret_cast<const uint64_t*>(H + row_off + col);
+        uint16_t hv[4]; __builtin_memcpy(hv, &h4, 8);
+        if constexpr (HAS_RES) {
+            uint64_t d4 = *reinterpret_cast<const uint64_t*>(delta + row_off + col);
+            uint64_t g4 = *reinterpret_cast<const uint64_t*>(gate + (PER_TOKEN_MOD ? row_off : (size_t)0) + col);
+            uint16_t dv[4], gv[4], out_h[4];
+            __builtin_memcpy(dv, &d4, 8);
+            __builtin_memcpy(gv, &g4, 8);
+            #pragma unroll
+            for (int i = 0; i < 4; i++) {
+                float v = fmaf(tanhf(bf16_to_float(gv[i])), bf16_to_float(dv[i]), bf16_to_float(hv[i]));
+                reg[c][i] = v;
+                lsum += v;
+                out_h[i] = float_to_bf16_rn(v);
+            }
+            uint64_t packed_h; __builtin_memcpy(&packed_h, out_h, 8);
+            *reinterpret_cast<uint64_t*>(H_out + row_off + col) = packed_h;
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 4; i++) {
+                float v = bf16_to_float(hv[i]);
+                reg[c][i] = v;
+                lsum += v;
+            }
+        }
+    }
+
+    float wsum = wave32_sum(lsum);
+    if (lane == 0) sRed[wid] = wsum;
+    __syncthreads();
+    if (wid == 0) {
+        float t = (lane < 8) ? sRed[lane] : 0.0f;
+        t = wave32_sum(t);
+        if (lane == 0) sRed[0] = t / (float)K;
+    }
+    __syncthreads();
+    float mean = sRed[0];
+
+    float lvar = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < CHUNKS_PER_WAVE; c++) {
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            float d = reg[c][i] - mean;
+            reg[c][i] = d;
+            lvar = fmaf(d, d, lvar);
+        }
+    }
+    float wvar = wave32_sum(lvar);
+    if (lane == 0) sRed[wid] = wvar;
+    __syncthreads();
+    if (wid == 0) {
+        float t = (lane < 8) ? sRed[lane] : 0.0f;
+        t = wave32_sum(t);
+        if (lane == 0) sRed[0] = rsqrtf(t / (float)K + eps);
+    }
+    __syncthreads();
+    float inv_std = sRed[0];
+
+    float lmax = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < CHUNKS_PER_WAVE; c++) {
+        int kb  = wid + c * 8;
+        int col = kb * 128 + lane * 4;
+        uint64_t s4 = *reinterpret_cast<const uint64_t*>(mod_sc + (PER_TOKEN_MOD ? row_off : (size_t)0) + col);
+        uint16_t sv[4]; __builtin_memcpy(sv, &s4, 8);
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            reg[c][i] = reg[c][i] * inv_std * (1.0f + bf16_to_float(sv[i]));
+        }
+        if constexpr (HAD_SIZE > 0) wave32_fwht_4f<HAD_SIZE>(reg[c], lane);
+        float cm = fmaxf(fmaxf(fabsf(reg[c][0]), fabsf(reg[c][1])),
+                         fmaxf(fabsf(reg[c][2]), fabsf(reg[c][3])));
+        lmax = fmaxf(lmax, cm);
+    }
+    float wmax = wave32_max(lmax);
+    if (lane == 0) sRed[wid] = wmax;
+    __syncthreads();
+    if (wid == 0) {
+        float t = (lane < 8) ? sRed[lane] : 0.0f;
+        t = wave32_max(t);
+        if (lane == 0) sRed[0] = fmaxf(t / (6.0f * 256.0f), 1e-6f);
+    }
+    __syncthreads();
+    float tok_gs = sRed[0];
+    if (threadIdx.x == 0) scaleTok[m] = tok_gs;
+
+    uint8_t* dst_fp4 = X_fp4  + (size_t)m * (K >> 1);
+    uint8_t* dst_sc  = scaleX + (size_t)m * (K >> 4);
+    #pragma unroll
+    for (int c = 0; c < CHUNKS_PER_WAVE; c++) {
+        int kb = wid + c * 8;
+        quant_nvfp4_4over6_4f(reg[c], tok_gs, lane, dst_fp4, dst_sc, kb * 128 + lane * 4);
     }
 }
 
@@ -428,6 +723,53 @@ inline void quantize_nvfp4_1x16(const uint16_t* X, uint8_t* X_fp4, uint8_t* scal
     else if (had_size == 32)  detail::quantize_nvfp4_1x16_kernel<32> <<<grid, 256, 0, stream>>>(X, X_fp4, scaleX, M, K, global_scale);
     else if (had_size == 16)  detail::quantize_nvfp4_1x16_kernel<16> <<<grid, 256, 0, stream>>>(X, X_fp4, scaleX, M, K, global_scale);
     else                      detail::quantize_nvfp4_1x16_kernel<0>  <<<grid, 256, 0, stream>>>(X, X_fp4, scaleX, M, K, global_scale);
+}
+
+inline void quantize_nvfp4_pertoken_1x16(const uint16_t* X, uint8_t* X_fp4, uint8_t* scaleX, float* scaleTok,
+                                         int M, int K, int had_size = 128, hipStream_t stream = 0) {
+    if (K <= 4096) {
+        if (had_size == 128) detail::quantize_nvfp4_pertoken_1x16_kernel<128, true> <<<M, 256, 0, stream>>>(X, X_fp4, scaleX, scaleTok, M, K);
+        else                 detail::quantize_nvfp4_pertoken_1x16_kernel<0,   true> <<<M, 256, 0, stream>>>(X, X_fp4, scaleX, scaleTok, M, K);
+    } else {
+        if (had_size == 128) detail::quantize_nvfp4_pertoken_1x16_kernel<128, false><<<M, 256, 0, stream>>>(X, X_fp4, scaleX, scaleTok, M, K);
+        else                 detail::quantize_nvfp4_pertoken_1x16_kernel<0,   false><<<M, 256, 0, stream>>>(X, X_fp4, scaleX, scaleTok, M, K);
+    }
+}
+
+inline void swiglu_quant_nvfp4_pertoken(const uint16_t* GU, uint8_t* H_fp4, uint8_t* scaleH, float* scaleTok,
+                                        int M, int N, int had_size = 128, int act_id = 1, hipStream_t stream = 0) {
+    if (act_id == 2) {
+        if (had_size == 128) detail::swiglu_quant_nvfp4_pertoken_kernel<2, 128><<<M, 256, 0, stream>>>(GU, H_fp4, scaleH, scaleTok, M, N);
+        else                 detail::swiglu_quant_nvfp4_pertoken_kernel<2, 0>  <<<M, 256, 0, stream>>>(GU, H_fp4, scaleH, scaleTok, M, N);
+    } else {
+        if (had_size == 128) detail::swiglu_quant_nvfp4_pertoken_kernel<1, 128><<<M, 256, 0, stream>>>(GU, H_fp4, scaleH, scaleTok, M, N);
+        else                 detail::swiglu_quant_nvfp4_pertoken_kernel<1, 0>  <<<M, 256, 0, stream>>>(GU, H_fp4, scaleH, scaleTok, M, N);
+    }
+}
+
+inline void adaln_quant_nvfp4_pertoken(
+    const uint16_t* H, uint16_t* H_out, const uint16_t* delta, const uint16_t* gate, const uint16_t* mod_sc,
+    uint8_t* X_fp4, uint8_t* scaleX, float* scaleTok,
+    int M, int K, float eps, bool has_res, bool per_token_mod, int had_size = 128, hipStream_t stream = 0) {
+    if (K == 4096) {
+        if (had_size == 128) {
+            if (has_res) {
+                if (per_token_mod) detail::adaln_quant_nvfp4_pertoken_reg_kernel<true,  true,  4, 128><<<M, 256, 0, stream>>>(H, H_out, delta, gate, mod_sc, X_fp4, scaleX, scaleTok, M, K, eps);
+                else               detail::adaln_quant_nvfp4_pertoken_reg_kernel<true,  false, 4, 128><<<M, 256, 0, stream>>>(H, H_out, delta, gate, mod_sc, X_fp4, scaleX, scaleTok, M, K, eps);
+            } else {
+                if (per_token_mod) detail::adaln_quant_nvfp4_pertoken_reg_kernel<false, true,  4, 128><<<M, 256, 0, stream>>>(H, nullptr, delta, gate, mod_sc, X_fp4, scaleX, scaleTok, M, K, eps);
+                else               detail::adaln_quant_nvfp4_pertoken_reg_kernel<false, false, 4, 128><<<M, 256, 0, stream>>>(H, nullptr, delta, gate, mod_sc, X_fp4, scaleX, scaleTok, M, K, eps);
+            }
+        } else {
+            if (has_res) {
+                if (per_token_mod) detail::adaln_quant_nvfp4_pertoken_reg_kernel<true,  true,  4, 0><<<M, 256, 0, stream>>>(H, H_out, delta, gate, mod_sc, X_fp4, scaleX, scaleTok, M, K, eps);
+                else               detail::adaln_quant_nvfp4_pertoken_reg_kernel<true,  false, 4, 0><<<M, 256, 0, stream>>>(H, H_out, delta, gate, mod_sc, X_fp4, scaleX, scaleTok, M, K, eps);
+            } else {
+                if (per_token_mod) detail::adaln_quant_nvfp4_pertoken_reg_kernel<false, true,  4, 0><<<M, 256, 0, stream>>>(H, nullptr, delta, gate, mod_sc, X_fp4, scaleX, scaleTok, M, K, eps);
+                else               detail::adaln_quant_nvfp4_pertoken_reg_kernel<false, false, 4, 0><<<M, 256, 0, stream>>>(H, nullptr, delta, gate, mod_sc, X_fp4, scaleX, scaleTok, M, K, eps);
+            }
+        }
+    }
 }
 
 inline void fwht_bf16_inplace(uint16_t* X, int M, int K, int had_size = 128, hipStream_t stream = 0) {
