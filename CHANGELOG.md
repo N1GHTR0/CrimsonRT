@@ -5,8 +5,8 @@
 First public release of **CrimsonRT** (`rdna4_kernels`) — a header-only, zero-Triton bare-metal HIP/ROCm C++20 kernel fusion library and PyTorch inference runtime built for **AMD RDNA 4 (`gfx1200` / `gfx1201`)**.
 
 ### Highlights
-- **Tilewise & Micro-Block Scaled GEMMs (`gemm_base.hpp`):**
-  - BF16 WMMA (`~75 TFLOPS`), OCP FP8 (`109–117 TFLOPS`), Tilewise DeepGEMM `1×128 × 128×128` Block-Scaled FP8 (`95 TFLOPS`), and Per-Token Four-Over-Six (`4/6`) NVFP4 `1×16` (`71 TFLOPS` on 32-CU RX 9060 XT).
+- **Block-Scaled GEMMs (`gemm_base.hpp`):**
+  - BF16 WMMA (`~75 TFLOPS`), OCP FP8 (`109–117 TFLOPS`), Block-Scaled DeepGEMM `1×128 × 128×128` FP8 (`95 TFLOPS`), and Per-Token Four-Over-Six (`4/6`) Block-Scaled NVFP4 `1×16` (`71 TFLOPS` on 32-CU RX 9060 XT).
 - **17 Bare-Metal Kernel Fusion Levels (`L01–L17b`, 498 compiled kernels):**
   - `L01–L08`: Bias+Act, AdaLN-Zero Residual (Unit/PerChannel/PerToken), Dual-GEMM SwiGLU/GEGLU, 4-in-1 Pre-GEMM Norm+FWHT+Quant, QKV+QK-RMSNorm+RoPE+FWHT, Gated DeltaNet (`Qwen4-35B-A3B`), FlashAttn FP8 Prep.
   - `L09–L10`: 4-in-1 MoE Router+TopK (`E=128/256`) & Single-Launch Grouped MoE Expert SwiGLU.

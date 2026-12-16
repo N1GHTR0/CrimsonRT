@@ -8,13 +8,13 @@
 
 **CrimsonRT** (`rdna4_kernels`) is a **header-only**, **zero-Triton** bare-metal HIP/ROCm C++20 kernel fusion library and PyTorch inference runtime built specifically for **AMD RDNA 4 GPUs** (Radeon RX 9060 XT `gfx1200`, RX 9070 / 9070 XT `gfx1201`).
 
-Built around RDNA 4's exact hardware execution model (**Wave32 WMMA**, **128 KB LDS/WGP**, **320 GB/s GDDR6**), CrimsonRT combines **tilewise block-scaled FP8 (`1×128 × 128×128` DeepGEMM)**, **per-token Four-Over-Six NVFP4 (`1×16`)**, **OCP MXFP8 (`ue8m0`)**, **Turbo SageAttention-2++**, and **17 levels of epilogue/mega-kernel fusions** that eliminate intermediate VRAM round-trips by aliasing GEMM LDS via `__shared__ union` and executing norms, RoPE, FWHT Hadamard rotations, SwiGLU, Top-K routing, and dynamic quantization directly in Wave32 registers.
+Built around RDNA 4's exact hardware execution model (**Wave32 WMMA**, **128 KB LDS/WGP**, **320 GB/s GDDR6**), CrimsonRT combines **block-scaled FP8 (`1×128 × 128×128` DeepGEMM)**, **per-token Four-Over-Six block-scaled NVFP4 (`1×16`)**, **OCP MXFP8 (`ue8m0`)**, **Turbo SageAttention-2++**, and **17 levels of epilogue/mega-kernel fusions** that eliminate intermediate VRAM round-trips by aliasing GEMM LDS via `__shared__ union` and executing norms, RoPE, FWHT Hadamard rotations, SwiGLU, Top-K routing, and dynamic quantization directly in Wave32 registers.
 
 ---
 
 ## Why CrimsonRT? (2026 ROCm / RDNA 4 Competitive Comparison)
 
-| Stack / Library | Target Arch | Engine | Tilewise FP8 (`1×128`) | NVFP4 (`4/6` Per-Tok) | Full-Block DiT Fusion | Native MoE Decode (`NVFP4`+`MXFP8`) | Verified RDNA 4 E2E Speedup |
+| Stack / Library | Target Arch | Engine | Block-Scaled FP8 (`1×128`) | NVFP4 (`4/6` Per-Tok) | Full-Block DiT Fusion | Native MoE Decode (`NVFP4`+`MXFP8`) | Verified RDNA 4 E2E Speedup |
 |---|---|---|---|---|---|---|---|
 | **AMD ROCm (`CK` / `hipBLASLt` / `AITER`)** | CDNA (`gfx942`/`950`) first; `gfx120x` experimental | ASM (CDNA) + Triton (RDNA 4) | Triton fallback / patches | No (basic MXFP4 only in ROCm 10.2+) | No | CDNA-first | Baseline (`1.0×`, `40–66T` BF16) |
 | **`SageAttention-RDNA4` / PR #368** | `gfx1200` / `gfx1201` | HIP + Triton | No | No | **Attention-only** | No | `1.5–3×` attn, only **`5–14%` E2E step** |
@@ -45,7 +45,7 @@ Every kernel in this library maps directly to real production layers in six mode
 CrimsonRT/
 ├── include/rdna4/
 │   ├── common.hpp                            # WMMA types, XOR swizzles, DPP FP8 repack, 14-op NVFP4 unpack, Wave32 FWHT
-│   ├── gemm_base.hpp                         # Base GEMMs: BF16, OCP FP8, Tilewise DeepGEMM (1x128), Per-Token NVFP4 (1x16)
+│   ├── gemm_base.hpp                         # Base GEMMs: BF16, OCP FP8, Block-Scaled DeepGEMM (1x128), Block-Scaled NVFP4 (1x16)
 │   ├── 01_gemm_bias_act.hpp                  # [L01] GEMM + Bias + SiLU / GELU / ReLU² (BF16 / FP8 / NVFP4)
 │   ├── 02_gemm_adaln_residual.hpp            # [L02] GEMM + Bias + AdaLN-Zero Gate (Unit/PerCh/PerTok) + Residual
 │   ├── 03_gemm_swiglu.hpp                    # [L03] Fused Dual-GEMM SwiGLU / GEGLU (shared X in LDS, no weight repack)
