@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rdna4-kernels"
-version = "0.1.1"
+version = "0.1.2"
 description = "CrimsonRT — Bare-Metal HIP/ROCm Kernel Fusion, Block-Scaled FP8/NVFP4/MXFP8, SageAttention-2++, & MoE Inference Runtime for AMD RDNA 4 (gfx1200 / gfx1201)"
 readme = "README.md"
 license = "MIT"

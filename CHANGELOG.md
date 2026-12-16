@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.1.2] — 2026-12-16
+
+Clean-tree benchmark verification & documentation accuracy update on **AMD Radeon RX 9060 XT 16 GB (`gfx1200`)**.
+
+### Changes
+- **Headline & default pipeline alignment:**
+  - Updated README headline to the DiT + tiled `BF16 + L16b` VAE simultaneously GPU-resident configuration (**`9.32 s`** warm / `12.72 s` cold single-shot, `7.83 GB` resident / `13.02 GB` peak VRAM, no DiT CPU offload); moved `8.58 s` (untiled FP16 VAE after releasing DiT) to a footnote with its exact condition.
+  - Changed `optimize_qwen_image_21_pipeline` default `vae_dtype` to `torch.bfloat16` and added `pipe.vae.enable_tiling()` + separate `CPU text_encoder load` (`~1.05 s`) vs `CPU encode_prompt` (`~41.6–44.0 s`) timing to `python/run_qwen_image_21_turbo.py` and `examples/01_qwen_image_21_turbo.py`.
+- **Full 10-benchmark suite + separate Qwen E2E raw log from clean commit (`5e1cf96`):**
+  - Expanded `scripts/run_benchmarks.sh` to run all 10 C++ benchmark targets + `test_ops.py` (`benchmarks/results/rx9060xt_gfx1200.txt`, `Commit: 5e1cf96 (clean)`).
+  - Added `scripts/run_qwen_e2e_bench.sh` and committed `benchmarks/results/rx9060xt_gfx1200_qwen21_e2e.txt` (`Commit: 5e1cf96 (clean)`).
+  - Refreshed all README tables (including Section 5 `bench_qkv_sage_e2e` and `bench_deepgemm_fusions`) directly from the clean-commit logs.
+- **Explicit slow-path & experimental reporting:**
+  - Documented slow cases honestly in README: `L09` BF16 router (`0.97×` for E=128, `0.68×` for E=256), `NVFP4` linear at `M=4096` (`0.64×` vs BF16), `DeepGEMM` linear at small `N=3072` (`0.92×`), and `L15` GEMV at `M=8` DeepFP8 (`0.70×` vs WMMA).
+  - Simplified Experimental `Inkling-2-Mini` section: removed the unprofiled Python-overhead claim and kernel projection table, keeping only the measured real-weights `4.7 tok/s` end-to-end result.
+
 ## [0.1.1] — 2026-12-16
 
 Reproducibility, accuracy, and documentation audit release on **AMD Radeon RX 9060 XT 16 GB (`gfx1200`)**.

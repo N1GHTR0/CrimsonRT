@@ -3,16 +3,16 @@
 [![Hardware](https://img.shields.io/badge/Tested%20On-RX%209060%20XT%2016GB%20(gfx1200)-red)]()
 [![ROCm](https://img.shields.io/badge/ROCm-7.1%2B%20%2F%20HIP%20C%2B%2B20-blue)]()
 [![Fusions](https://img.shields.io/badge/Kernel%20Fusions-17%20Levels%20(L01--L17b)-brightgreen)]()
-[![Release](https://img.shields.io/badge/Release-v0.1.1-orange)]()
+[![Release](https://img.shields.io/badge/Release-v0.1.2-orange)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**~2× faster per DiT step than PyTorch ROCm AOTriton FA2 — generating 1024×1024 `Qwen/Qwen-Image-2.1-Turbo` in 8.58 s GPU DiT + VAE (excluding ~41–42 s CPU prompt encode) on a 16 GB RX 9060 XT with no DiT CPU offload.**
+**~2× faster per DiT step than PyTorch ROCm AOTriton FA2 — generating 1024×1024 `Qwen/Qwen-Image-2.1-Turbo` in 9.32 s warm GPU DiT + tiled BF16/L16b VAE (both resident on 16 GB RX 9060 XT, no DiT CPU offload; excluding ~1.05 s CPU text-encoder load and ~42.2 s CPU prompt encode).**
 
 **CrimsonRT** (`rdna4_kernels`) is a **header-only**, **zero-Triton** bare-metal HIP/ROCm C++20 kernel fusion library and PyTorch inference runtime focused on accelerating **Image & Video Diffusion models (DiT + VAE)** on **AMD RDNA 4**. It implements **block-scaled FP8 (`1×128 × 128×128` DeepGEMM)**, **per-token Four-Over-Six NVFP4 (`1×16`)**, **SageAttention-2++**, and full-block epilogue/mega-kernel fusions (`L13 → L12 → MLP → L16/L16b VAE`) that eliminate intermediate VRAM round-trips by aliasing GEMM LDS via `__shared__ union` and executing norms, RoPE, FWHT Hadamard rotations, SwiGLU, and quantization in Wave32 registers.
 
 - **Production Focus:** `Qwen-Image 2.1` / `Qwen-Image-2.1-Turbo` (Diffusers) — ComfyUI custom nodes & Video DiT (`Wan` / `LTX-2.5`) next.
 - **Experimental:** Bare-metal LLM & Sparse MoE decode kernels (`L07`, `L09`, `L10`, `L14`, `L17/L17b` `Inkling-2-Mini`) — see Section 7.
-- **Hardware Scope & Community Benchmarks:** All numbers below were measured on **AMD Radeon RX 9060 XT 16 GB (`gfx1200`, ROCm 7.1/7.2)**; raw unedited output is committed in [benchmarks/results/rx9060xt_gfx1200.txt](benchmarks/results/rx9060xt_gfx1200.txt). `gfx1201` (RX 9070 / 9070 XT) targets the same Wave32 WMMA ISA (`RDNA4_GPU_TARGET=gfx1201`) but is **currently untested on silicon** — **have an RX 9070 / 9070 XT?** Run `./scripts/run_benchmarks.sh` and share your log in an Issue or PR!
+- **Hardware Scope & Community Benchmarks:** All numbers below were measured on **AMD Radeon RX 9060 XT 16 GB (`gfx1200`, ROCm 7.1/7.2)** on clean commit `5e1cf96`; raw unedited logs are committed in [benchmarks/results/rx9060xt_gfx1200.txt](benchmarks/results/rx9060xt_gfx1200.txt) (all 10 C++ benchmarks + PyTorch ops) and [benchmarks/results/rx9060xt_gfx1200_qwen21_e2e.txt](benchmarks/results/rx9060xt_gfx1200_qwen21_e2e.txt) (Qwen E2E). `gfx1201` (RX 9070 / 9070 XT) targets the same Wave32 WMMA ISA (`RDNA4_GPU_TARGET=gfx1201`) but is **currently untested on silicon** — **have an RX 9070 / 9070 XT?** Run `./scripts/run_benchmarks.sh` and share your log in an Issue or PR!
 
 ---
 
@@ -24,7 +24,7 @@
 | **ROCm `CK` / `AITER`** | CDNA (`gfx942`/`950`) first | ASM (CDNA) + Triton (`gfx120x`) | Triton fallback | Experimental | No | CDNA-first | Consumer `gfx1200` is secondary target |
 | **`SageAttention-RDNA4` / PR #368** | `gfx1200` / `gfx1201` | HIP + Triton | No | No | Attention-only | No | Speeds up SDPA (`~1.5–3×`), typical E2E DiT step gain `~5–14%` |
 | **`deepseek-ai/DeepGEMM`** | NVIDIA `SM90`/`SM100` | CUDA / PTX (TMA) | CUDA-only | Blackwell-only | Partial | CUDA-only | Does not run on AMD |
-| **CrimsonRT (`v0.1.1`)** | **`gfx1200`** *(tested)* / `gfx1201` *(untested)* | **Pure HIP C++ (0 Triton)** | **`~95 TFLOPS`** | **`~71 TFLOPS`** | **Full block** (`L13→L12→MLP→L16b`) | **`L17/L17b`** *(exp.)* | **`~2×` vs AOTriton FA2**; **`8.58 s`** `1024²` DiT+VAE (`27.92 dB` / `0.9634 SSIM`) |
+| **CrimsonRT (`v0.1.2`)** | **`gfx1200`** *(tested)* / `gfx1201` *(untested)* | **Pure HIP C++ (0 Triton)** | **`106.4 TFLOPS`** | **`~71 TFLOPS`** | **Full block** (`L13→L12→MLP→L16b`) | **`L17/L17b`** *(exp.)* | **`~2×` vs AOTriton FA2**; **`9.32 s`** warm `1024²` DiT+tiled VAE (`13.02 GB` peak) |
 
 ---
 
@@ -57,11 +57,14 @@ CrimsonRT/
 ├── python/
 │   ├── build_ext.py                          # Direct hipcc builder + kernel resource checker
 │   ├── bench_qwen_image_21.py                # End-to-End Qwen-Image 2.1 DiT + VAE benchmark
+│   ├── run_qwen_image_21_turbo.py            # 16 GB GPU-resident Qwen-Image-2.1-Turbo generator (CPU encode + tiled BF16 VAE)
 │   ├── eval_qwen_image_21_turbo.py           # Real-weights 1024x1024 PSNR/SSIM/SQNR eval
-│   ├── bench_inkling2_e2e.py                 # Cold-L3 Inkling-2-Mini kernel projection benchmark
+│   ├── bench_inkling2_e2e.py                 # Cold-L3 Inkling-2-Mini microbenchmark
 │   ├── run_inkling2.py                       # Streaming BF16 -> NVFP4/MXFP8 Inkling-2-Mini runner
 │   └── rdna4_kernels/                        # PyTorch/Diffusers/Transformers integrations
-├── scripts/run_benchmarks.sh                 # One-command reproducible benchmark & raw log collector (gfx1200 / gfx1201)
+├── scripts/
+│   ├── run_benchmarks.sh                     # One-command runner for all 10 C++ benchmarks + PyTorch ops
+│   └── run_qwen_e2e_bench.sh                 # Reproducible Qwen-Image-2.1-Turbo E2E log collector
 ├── examples/                                 # Minimal runnable usage examples
 ├── benchmarks/                               # Reproducible C++/HIP silicon benchmark suite + raw results/ logs
 ├── CMakeLists.txt
@@ -73,42 +76,50 @@ CrimsonRT/
 
 ## Silicon Benchmarks — AMD Radeon RX 9060 XT 16 GB (`gfx1200`)
 
-All C++ kernel benchmarks below are reproducible directly via `./scripts/run_benchmarks.sh` (unedited log committed in [benchmarks/results/rx9060xt_gfx1200.txt](benchmarks/results/rx9060xt_gfx1200.txt)).
+All numbers in Sections 2–6 come directly from the clean-commit (`5e1cf96`) raw logs in [benchmarks/results/rx9060xt_gfx1200.txt](benchmarks/results/rx9060xt_gfx1200.txt) and [benchmarks/results/rx9060xt_gfx1200_qwen21_e2e.txt](benchmarks/results/rx9060xt_gfx1200_qwen21_e2e.txt).
 
 ### 1. End-to-End `Qwen/Qwen-Image-2.1` & `Qwen/Qwen-Image-2.1-Turbo` (`1024×1024`)
 
-*(PyTorch `2.13.0+rocm7.1`, Diffusers `0.44.0.dev0`, RX 9060 XT 16 GB. Because the Qwen2.5-VL `text_encoder` is ~17.5 GB in BF16, prompt encoding runs once on CPU in **41.1–42.0 s** and is freed before GPU DiT + VAE inference; GPU timings below exclude CPU prompt encode.)*
+*(PyTorch `2.13.0+rocm7.1`, Diffusers `0.44.0.dev0`, RX 9060 XT 16 GB. Because the Qwen2.5-VL `text_encoder` is ~17.5 GB in BF16, it runs once on CPU (**`1.04–1.07 s` load** + **`41.59–44.03 s` `encode_prompt`** for 46 tokens) and is freed before GPU inference. One-time DiT+VAE load & quantization takes `38.55 s` for FP8 / `42.55 s` for NVFP4. GPU DiT+VAE times below exclude CPU prompt encode and model loading.)*
 
 | Run | Baseline (Same Hardware) | CrimsonRT | Speedup | Quality / Measured VRAM |
 |---|---|---|---|---|
-| **Full 32L 7B DiT (per-step)** | `~1747 ms/step` *(AOTriton FA2 BF16; OOMs w/ VAE in 16 GB)* | **`883.8 ms/step`** *(DeepFP8 + L13 + L12 + 95T MLP)* | **`1.98×`** vs AOTriton | `7.27 GB` DiT / `12.44 GB` peak |
-| **`Qwen-Image-2.1-Turbo` (8-step, warm GPU DiT + untiled FP16 VAE)**² | `~15.0 s` *(AOTriton BF16 DiT + FP16 VAE est. w/o offload)*¹ | **`8.58 s`** *(DiT `7.58 s` + FP16/L16b VAE `1.00 s`; excl. ~42 s CPU encode)* | **`~1.8×`** vs AOTriton¹ | **`27.92 dB PSNR` / `0.9634 SSIM`** (`Latent Cos 0.9968`), `12.99 GB` peak |
-| **`examples/01` Clean Single-Shot (`deepgemm_fp8`, tiled BF16+L16b VAE)**³ | — | **`13.58 s`** cold GPU DiT+VAE *(+ `42.00 s` CPU prompt encode)* | Single-process, 0 offload | `7.83 GB` resident / **`13.01 GB` peak VRAM** (0 NaNs on high-contrast prompts) |
-| **`Qwen-Image-2.1-Turbo` Low-VRAM (`nvfp4`, Per-Token `4/6` + H128)** | `~15.0 s` *(AOTriton BF16 + FP16 VAE est.)*¹ | **`12.91 s`** warm *(DiT `11.98 s` + untiled VAE `0.93 s`)* / `16.92 s` cold `examples/01` *(+ `41.12 s` CPU encode)* | Lower VRAM footprint | **`4.74 GB` resident / `9.86 GB` peak VRAM**, `16.26 dB` Latent SQNR (`Cos 0.9881`), `0.8824 SSIM` |
+| **Full 32L 7B DiT (per-step)** | `~1747 ms/step` *(AOTriton FA2 BF16; OOMs w/ VAE in 16 GB)* | **`883.8 ms/step`** *(DeepFP8 + L13 + L12 + MLP)* | **`1.98×`** vs AOTriton | `7.27 GB` DiT / `12.44 GB` peak |
+| **`Qwen-Image-2.1-Turbo` Default (`deepgemm_fp8` + tiled BF16/L16b VAE, DiT+VAE both on GPU)**¹ | `~15.0 s` *(AOTriton BF16 DiT + FP16 VAE est. w/o offload)*² | **`9.32 s`** warm / **`12.72 s`** cold single-shot *(excl. `1.07 s` TE load + `42.22 s` CPU encode)* | **`~1.6×`** vs AOTriton est.² | `7.83 GB` resident / **`13.02 GB` peak VRAM**, 0 NaNs on high-contrast prompts |
+| **`Qwen-Image-2.1-Turbo` Low-VRAM (`nvfp4`, Per-Token `4/6` + H128 + tiled BF16/L16b VAE)** | `~15.0 s` *(AOTriton BF16 + FP16 VAE est.)*² | **`13.69 s`** warm / **`20.92 s`** cold single-shot *(excl. `1.04 s` TE load + `44.03 s` CPU encode)* | Lower VRAM footprint | **`4.74 GB` resident / `9.87 GB` peak VRAM**, `16.26 dB` Latent SQNR (`Cos 0.9881`), `0.8824 SSIM` |
 | **`AutoencoderKLQwenImage21` VAE `1024×1024` (Real Photo Latent)** | `1121 ms` *(PyTorch FP16, `63.07 dB`)* / **OOM** *(GPU FP32)* | **`889.3 ms`** *(untiled FP16 + 62× L16b; `11.74 GB` peak alone)* | **`1.26×`** vs PyTorch FP16 | **`63.12 dB PSNR` / `0.99976 SSIM`** vs CPU FP32 *(vs PyTorch BF16 `54.18 dB`)* |
-| **Opt-in `RDNA4AdaLNCache` (`Qwen-Image-2.1-Turbo`, 8 steps, warm)** | `9.35 s` *(uncached warm DeepFP8 + tiled BF16/L16b VAE)* | **`7.65 s`** (`th=0.12`, `2/7` hits) / **`6.78 s`** (`th=0.30`, `3/7` hits) | **`1.22×` / `1.38×`** vs uncached | vs Uncached: **`23.97 dB` / `0.9303 SSIM`** (`th=0.12`) · **`22.99 dB` / `0.8873 SSIM`** (`th=0.30`) |
+| **Opt-in `RDNA4AdaLNCache` (`Qwen-Image-2.1-Turbo`, 8 steps, warm)** | `9.36 s` *(uncached warm DeepFP8 + tiled BF16/L16b VAE)* | **`7.65 s`** (`th=0.12`, `2/7` hits) / **`6.79 s`** (`th=0.30`, `3/7` hits) | **`1.22×` / `1.38×`** vs uncached | vs Uncached: **`26.30 dB` / `0.9433 SSIM`** (`th=0.12`) · **`22.50 dB` / `0.8825 SSIM`** (`th=0.30`) |
 
-*¹ Ground-truth accuracy reference for `Qwen-Image-2.1-Turbo` was generated on this 16 GB card using exact BF16 DiT with sequential CPU offload (`51.6 s`) + exact FP32 VAE on CPU (`43.9 s`) = `95.5 s` (`11.1×` slower than our `8.58 s` GPU-resident run, primarily because BF16 DiT + FP32 VAE does not fit in 16 GB VRAM without offload). An 8-layer synthetic sanity check (`bench_qwen_image_21.py`) measures `440.1 ms → 221.0 ms` (`1.99×` vs AOTriton FA2) with `Cos 0.99999` on random weights.*
-*² In `eval_qwen_image_21_turbo.py`, untiled `1024×1024` FP16 VAE runs after releasing the DiT (untiled Conv2d workspace alone peaks at `11.74 GB`).*
-*³ In `examples/01_qwen_image_21_turbo.py`, enabling `pipe.vae.enable_tiling()` keeps both the DiT and VAE simultaneously resident on 16 GB VRAM (`13.01 GB` peak for FP8, `9.86 GB` peak for NVFP4), and `vae_dtype=torch.bfloat16` avoids `AutoencoderKLQwenImage21` FP16 (`>65504`) overflow on bright/high-contrast prompts.*
+*¹ Untiled FP16/L16b VAE footnote: In `eval_qwen_image_21_turbo.py` (which frees the DiT before decoding the latent with untiled FP16/L16b VAE), warm GPU time is **`8.58 s`** (`7.58 s` DiT + `1.00 s` untiled FP16/L16b VAE, `12.99 GB` peak, **`27.92 dB PSNR` / `0.9634 SSIM`** vs exact BF16 DiT + FP32 CPU VAE). Untiled `1024×1024` VAE alone peaks at `11.74 GB` due to MIOpen Conv2d workspace, and `AutoencoderKLQwenImage21` can overflow FP16 (`>65504`) on bright/high-contrast prompts; therefore `optimize_qwen_image_21_pipeline` defaults to `vae_dtype=torch.bfloat16` and `run_qwen_image_21_turbo.py` enables `pipe.vae.enable_tiling()` so both DiT and VAE stay simultaneously resident on 16 GB VRAM.*
+*² Ground-truth accuracy reference for `Qwen-Image-2.1-Turbo` was generated on this 16 GB card using exact BF16 DiT with sequential CPU offload (`51.6 s`) + exact FP32 VAE on CPU (`43.9 s`) = `95.5 s` (primarily because BF16 DiT + FP32 VAE does not fit in 16 GB VRAM without offload).*
 
-### 2. Fused vs Unfused Kernels (`L01–L11`, `benchmarks/bench_all_fusions.cpp` & `bench_advanced_fusions.cpp`)
+### 2. Fused vs Unfused Kernels (`L01–L11`, `bench_all_fusions` & `bench_advanced_fusions`)
 
 | Level | Kernel | Shape / Config | Unfused | Fused | Speedup | Effective Perf |
 |---|---|---|---:|---:|---:|---:|
-| **L01** | `01_gemm_bias_act` (BF16 / FP8 / NVFP4) | `4096×4096×3072`, GELU | `1.86 / 1.17 / 2.06 ms` | `1.62 / 0.96 / 1.77 ms` | `1.15× / 1.22× / 1.16×` | `63.8 / 107.1 / 58.1 TFLOPS` |
-| **L02** | `02_gemm_adaln_residual` (BF16 / FP8 / NVFP4) | `4096×4096×4096`, AdaLN+Res | `2.73 / 1.71 / 2.63 ms` | `2.40 / 1.59 / 2.24 ms` | `1.14× / 1.08× / 1.17×` | `57.3 / 86.4 / 61.3 TFLOPS` |
-| **L03** | `03_gemm_swiglu` (BF16 / FP8 / NVFP4) | `4096×4096×3072`, SwiGLU | `3.37 / 2.05 / 3.64 ms` | `3.00 / 1.78 / 3.44 ms` | `1.12× / 1.16× / 1.06×` | `68.8 / 116.0 / 59.9 TFLOPS` |
-| **L04** | `04_pre_gemm_norm_hadamard_quant` (BF16 / FP8 / NVFP4) | `4096×4096`, Res+Norm+FWHT+Quant | `1.25 / 1.22 / 1.13 ms` | `0.69 / 0.43 / 0.39 ms` | `1.81× / 2.84× / 2.87×` | `272–291 GB/s` |
-| **L05** | `05_gemm_qk_rmsnorm_rope_hadamard` (BF16 / FP8) | `4096×9216×3072`, Int-RoPE+H128 | `4.57 / 3.23 ms` | `3.47 / 2.17 ms` | `1.32× / 1.49×` | `66.9 / 106.9 TFLOPS` |
-| **L06** | `06_gemm_swiglu_hadamard_quant` (BF16 / FP8 / NVFP4) | `4096×4096×3072`, SwiGLU+FWHT+Q | `3.82 / 2.45 / 4.16 ms` | `3.07 / 1.89 / 3.48 ms` | `1.24× / 1.30× / 1.20×` | `67.2 / 109.0 / 59.3 TFLOPS` |
-| **L07** | `07_gemm_gated_deltanet_proj` (BF16 / FP8 / NVFP4) | `4096×6144×3072`, QKVZ+SiLU+L2+H128 | `3.07 / 2.17 / 3.32 ms` | `2.30 / 1.42 / 2.72 ms` | `1.34× / 1.53× / 1.22×` | `67.3 / 109.0 / 56.8 TFLOPS` |
-| **L08** | `08_gemm_qk_norm_rope_fp8_quant` (BF16 / FP8) | `4096×9216×3072`, 5-in-1→FP8 | `5.02 / 3.64 ms` | `3.56 / 2.28 ms` | `1.41× / 1.60×` | `65.2 / 101.9 TFLOPS` |
-| **L09** | `09_moe_router_topk_softmax` (FP8 `E=256`) | `4096×256×4096`, Softmax+Top8 | `0.131 ms` | `0.132 ms` | `0.99×` | `64.9 TFLOPS` (0 logit VRAM) |
-| **L10** | `10_moe_grouped_expert_swiglu` (BF16 / FP8) | 64 experts, 4096 tok, `N=1024, K=2048` | `4.06 / 2.77 ms` | `2.99 / 1.41 ms` | `1.36× / 1.97×` | `11.5 / 24.3 TFLOPS` (1 launch vs 131) |
-| **L11** | `11_flash_attention_rdna4` (Bidir / Causal / Long) | `H24 S=2048` / `H32:8 S=2048` / `H24 S=4096` | `4.18 / 5.16 / 13.05 ms` | `2.11 / 1.85 / 8.23 ms` | `1.98× / 2.80× / 1.59×` | `24.4 / 18.6 / 25.1 TFLOPS` |
+| **L01** | `01_gemm_bias_act` (BF16 / FP8 / NVFP4) | `4096×4096×3072`, GELU | `1.89 / 1.18 / 2.06 ms` | `1.62 / 0.96 / 1.77 ms` | `1.16× / 1.23× / 1.16×` | `63.6 / 107.4 / 58.3 TFLOPS` |
+| **L02** | `02_gemm_adaln_residual` (BF16 / FP8 / NVFP4) | `4096×4096×4096`, AdaLN+Res | `2.73 / 1.71 / 2.64 ms` | `2.41 / 1.60 / 2.25 ms` | `1.13× / 1.07× / 1.18×` | `57.1 / 86.2 / 61.2 TFLOPS` |
+| **L03** | `03_gemm_swiglu` (BF16 / FP8 / NVFP4) | `4096×4096×3072`, SwiGLU | `3.47 / 2.04 / 3.66 ms` | `3.01 / 1.77 / 3.44 ms` | `1.15× / 1.15× / 1.06×` | `68.4 / 116.3 / 60.0 TFLOPS` |
+| **L04** | `04_pre_gemm_norm_hadamard_quant` (BF16 / FP8 / NVFP4) | `4096×4096`, Res+Norm+FWHT+Quant | `1.25 / 1.22 / 1.13 ms` | `0.69 / 0.43 / 0.39 ms` | `1.81× / 2.84× / 2.87×` | `273–291 GB/s` |
+| **L05** | `05_gemm_qk_rmsnorm_rope_hadamard` (BF16 / FP8) | `4096×9216×3072`, Int-RoPE+H128 | `4.58 / 3.18 ms` | `3.45 / 2.17 ms` | `1.33× / 1.46×` | `67.2 / 106.7 TFLOPS` |
+| **L06** | `06_gemm_swiglu_hadamard_quant` (BF16 / FP8 / NVFP4) | `4096×4096×3072`, SwiGLU+FWHT+Q | `3.83 / 2.47 / 4.11 ms` | `3.07 / 1.87 / 3.47 ms` | `1.25× / 1.32× / 1.18×` | `67.2 / 110.1 / 59.4 TFLOPS` |
+| **L07** | `07_gemm_gated_deltanet_proj` (BF16 / FP8 / NVFP4) | `4096×6144×3072`, QKVZ+SiLU+L2+H128 | `3.06 / 2.15 / 3.33 ms` | `2.30 / 1.43 / 2.70 ms` | `1.33× / 1.51× / 1.23×` | `67.2 / 108.3 / 57.3 TFLOPS` |
+| **L08** | `08_gemm_qk_norm_rope_fp8_quant` (BF16 / FP8) | `4096×9216×3072`, 5-in-1→FP8 | `4.92 / 3.61 ms` | `3.54 / 2.26 ms` | `1.39× / 1.59×` | `65.6 / 102.5 TFLOPS` |
+| **L09** | `09_moe_router_topk_softmax` (BF16 `E=128` / BF16 `E=256` / FP8 `E=256`) | `4096×E×K`, Sigmoid/Softmax+Top8 | `0.123 / 0.198 / 0.133 ms` | `0.127 / 0.291 / 0.131 ms` | **`0.97×` / `0.68×`** / `1.01×` | `25.4 / 29.5 / 65.4 TFLOPS` *(BF16 slower than unfused)* |
+| **L10** | `10_moe_grouped_expert_swiglu` (BF16 / FP8) | 64 experts, 4096 tok, `N=1024, K=2048` | `4.08 / 2.78 ms` | `2.94 / 1.42 ms` | `1.39× / 1.96×` | `11.6 / 24.2 TFLOPS` (1 launch vs 131) |
+| **L11** | `11_flash_attention_rdna4` (Bidir / Causal / Long) | `H24 S=2048` / `H32:8 S=2048` / `H24 S=4096` | `4.18 / 5.16 / 13.07 ms` | `2.10 / 1.85 / 8.21 ms` | `1.99× / 2.79× / 1.59×` | `24.6 / 18.5 / 25.1 TFLOPS` |
 
-### 3. Block-Scaled Quantization Accuracy vs Exact FP32 (`benchmarks/bench_quant_accuracy.cpp`, `M=1024, N=1024, K=3072`)
+#### PyTorch Drop-In Linear Regimes (`python/rdna4_kernels/test_ops.py`) — Fast & Slow Cases
+
+| Op & Shape | vs PyTorch BF16 `nn.Linear` | `rel_L2` / `CosSim` | Notes |
+|---|---:|---:|---|
+| `DeepGEMM Linear 4096×3072×3072` | `0.988 ms → 1.069 ms` (**`0.92×`**, slower) | `0.0363` / `0.99934` | Unfused input quant overhead outweighs FP8 gain on smaller square `N=3072` |
+| `DeepGEMM Linear 4096×12288×3072` | `4.929 ms → 3.666 ms` (**`1.34×`**) | `0.0363` / `0.99934` | Wider `N=12288` amortizes quant + wins cleanly |
+| `DeepGEMM Linear 1×12288×4096` | `0.379 ms → 0.166 ms` (**`2.28×`**) | `0.0356` / `0.99937` | Bandwidth-bound decode (`M=1`) |
+| `NVFP4 H128 Linear 4096×3072×3072` | `1.028 ms → 1.603 ms` (**`0.64×`**, slower) | `0.1247` / `0.99224` | Compute-bound large-M: software NVFP4 unpack + H128 is slower than BF16 (tradeoff for VRAM) |
+| `NVFP4 H128 Linear 1×12288×4096` | `0.384 ms → 0.063 ms` (**`6.09×`**) | `0.1235` / `0.99237` | Decode GEMV (`M=1`, 28 MB L3-resident weight) |
+
+### 3. Block-Scaled Quantization Accuracy vs Exact FP32 (`bench_quant_accuracy`, `M=1024, N=1024, K=3072`)
 
 | Format | Clean Gaussian `rel_L2` | Clean `CosineSim` | 15× Outlier `rel_L2` | 15× Outlier `SQNR` | 15× Outlier `CosineSim` |
 |---|---:|---:|---:|---:|---:|
@@ -117,7 +128,7 @@ All C++ kernel benchmarks below are reproducible directly via `./scripts/run_ben
 | **DeepGEMM `1×128` FP8** | `3.689%` | `0.999319` | `3.089%` | `30.20 dB` | `0.999523` |
 | **NVFP4 `1×16` E2M1 + E4M3** | `13.41%` | `0.991005` | `13.24%` | `17.56 dB` | `0.991244` |
 
-### 4. SageAttention-2++ (`benchmarks/bench_sage_attention.cpp`) vs Our BF16 FlashAttention-2
+### 4. SageAttention-2++ (`bench_sage_attention`) vs Our BF16 FlashAttention-2
 
 #### Quality Ablation vs Exact FP64-Accumulated FP32 (Outlier-Heavy Q/K/V, `S=512, H=8, D=128`)
 
@@ -133,67 +144,67 @@ All C++ kernel benchmarks below are reproducible directly via `./scripts/run_ben
 
 | Config | BF16 FA2 (`L11`) | Sage INT8 + `64×1` BlkV | **Sage INT8 + PerChV** | Speedup vs FA2 (Med) | FP8 + PerChV |
 |---|---:|---:|---:|---:|---:|
-| **Bidir `H24:24, S=2048`** | `2.09 [2.08–2.12] ms (24.7 T)` | `0.97 [0.96–0.98] ms (53.2 T)` | **`0.94 [0.93–0.94] ms (55.1 T)`** | **`2.23×`** | `0.93 [0.93–0.95] ms (55.4 T)` |
-| **Causal `H32:8, S=2048`** | `1.77 [1.76–1.77] ms (19.5 T)` | `0.74 [0.73–0.75] ms (46.4 T)` | **`0.72 [0.70–0.73] ms (47.6 T)`** | **`2.45×`** | `0.73 [0.72–0.73] ms (47.2 T)` |
-| **Bidir `H24:24, S=4096`** | `7.71 [7.63–7.77] ms (26.8 T)` | `3.64 [3.61–3.66] ms (56.7 T)` | **`3.47 [3.44–3.50] ms (59.4 T)`** | **`2.22×`** | `3.56 [3.53–3.56] ms (57.9 T)` |
-| **Causal `H32:8, S=4096`** | `6.42 [6.41–6.52] ms (21.4 T)` | `2.62 [2.62–2.67] ms (52.4 T)` | **`2.54 [2.51–2.56] ms (54.2 T)`** | **`2.53×`** | `2.53 [2.53–2.54] ms (54.3 T)` |
-| **Bidir `H24:24, S=8192`** | `30.72 [30.12–31.18] ms (26.8 T)` | `14.19 [14.16–14.24] ms (58.1 T)` | **`13.70 [13.69–13.72] ms (60.2 T)`** | **`2.24×`** | `13.98 [13.97–14.00] ms (59.0 T)` |
-| **Causal `H32:8, S=8192`** | `25.11 [24.83–25.54] ms (21.9 T)` | `9.89 [9.82–9.95] ms (55.6 T)` | **`9.52 [9.44–9.55] ms (57.8 T)`** | **`2.64×`** | `9.73 [9.71–9.78] ms (56.5 T)` |
+| **Bidir `H24:24, S=2048`** | `2.09 [2.08–2.12] ms (24.7 T)` | `0.97 [0.96–0.97] ms (53.2 T)` | **`0.93 [0.93–0.94] ms (55.4 T)`** | **`2.25×`** | `0.93 [0.92–0.93] ms (55.5 T)` |
+| **Causal `H32:8, S=2048`** | `1.77 [1.76–1.79] ms (19.4 T)` | `0.73 [0.72–0.75] ms (46.8 T)` | **`0.72 [0.71–0.73] ms (47.6 T)`** | **`2.46×`** | `0.72 [0.71–0.72] ms (47.6 T)` |
+| **Bidir `H24:24, S=4096`** | `7.69 [7.61–7.76] ms (26.8 T)` | `3.63 [3.59–3.64] ms (56.7 T)` | **`3.44 [3.44–3.50] ms (59.9 T)`** | **`2.23×`** | `3.57 [3.57–3.57] ms (57.7 T)` |
+| **Causal `H32:8, S=4096`** | `6.48 [6.37–6.53] ms (21.2 T)` | `2.63 [2.62–2.65] ms (52.2 T)` | **`2.52 [2.49–2.54] ms (54.5 T)`** | **`2.57×`** | `2.51 [2.51–2.59] ms (54.8 T)` |
+| **Bidir `H24:24, S=8192`** | `30.80 [30.21–31.26] ms (26.8 T)` | `14.22 [14.18–14.26] ms (58.0 T)` | **`13.71 [13.69–13.74] ms (60.1 T)`** | **`2.25×`** | `14.02 [13.98–14.03] ms (58.8 T)` |
+| **Causal `H32:8, S=8192`** | `25.17 [24.92–25.74] ms (21.8 T)` | `9.89 [9.88–9.91] ms (55.6 T)` | **`9.52 [9.50–9.59] ms (57.7 T)`** | **`2.64×`** | `9.77 [9.76–9.80] ms (56.3 T)` |
 
-*(Note: Against PyTorch ROCm 7.1's default math/unfused SDPA when experimental AOTriton is disabled, `S=4096` runs ~30×–54× faster; against our own fused BF16 FlashAttention-2 above, the settled algorithmic/quantization speedup is **2.22×–2.64×**.)*
+*(Note: Against PyTorch ROCm 7.1's default math/unfused SDPA when experimental AOTriton is disabled, `S=4096` runs ~30×–54× faster; against our own fused BF16 FlashAttention-2 above, the settled algorithmic/quantization speedup is **2.23×–2.64×**.)*
 
 ### 5. Attention Block (`L13 7-in-1 → L12`) & DeepGEMM Fusions (`bench_qkv_sage_e2e`, `bench_deepgemm_fusions`)
 
 | Kernel / Pipeline | Shape | Latency | Effective Perf | Reference Comparison |
 |---|---|---:|---:|---|
-| **`L13 (7-in-1) + L12` Bidir DiT** | `H24:24, S=4096, K=3072` | `6.23 ms` | `108.8 TFLOPS` (L13) | `2.50×` vs our BF16-FA2 pipeline (`15.56 ms`) |
-| **`L13 (7-in-1) + L12` Causal LLM** | `H32:8, S=4096, K=4096` | `5.04 ms` | `97.8 TFLOPS` (L13) | `2.70×` vs our BF16-FA2 pipeline (`13.60 ms`) |
-| **`L01` DeepGEMM Bias+SiLU** | `4096×12288×3072` | `4.20 ms` | `73.7 TFLOPS` | `rel_L2 = 0.00166` |
-| **`L02` DeepGEMM AdaLN+Residual** | `4096×3072×3072` | `1.06 ms` | `73.1 TFLOPS` | `rel_L2 = 0.00164` |
-| **`L06` DeepGEMM SwiGLU+H128→FP8** | `4096×8192×3072` | `6.35 ms` | `65.0 TFLOPS` | `rel_L2 = 0.0260` |
-| **`L13` DeepGEMM QKV-SagePrep** | `4096×9216×3072` | `2.66 ms` | `87.3 TFLOPS` | `Q=0.0065, V=0.025` |
+| **`L13 (7-in-1) + L12` Bidir DiT** | `H24:24, S=4096, K=3072` | `6.387 ms` | `100.5 TFLOPS` (L13) | `2.38×` vs our BF16-FA2 pipeline (`15.196 ms`) / `1.07×` vs unfused Sage |
+| **`L13 (7-in-1) + L12` Causal LLM** | `H32:8, S=4096, K=4096` | `5.157 ms` | `95.5 TFLOPS` (L13) | `2.67×` vs our BF16-FA2 pipeline (`13.787 ms`) / `1.04×` vs unfused Sage |
+| **`L13 (7-in-1) + L12` Bidir DiT (2K)** | `H24:24, S=2048, K=3072` | `2.202 ms` | `105.9 TFLOPS` (L13) | `2.01×` vs our BF16-FA2 pipeline (`4.437 ms`) / `1.18×` vs unfused Sage |
+| **`L13 (7-in-1) + L12` Causal LLM (2K)** | `H32:8, S=2048, K=4096` | `1.906 ms` | `101.8 TFLOPS` (L13) | `2.82×` vs our BF16-FA2 pipeline (`5.372 ms`) / `1.15×` vs unfused Sage |
+| **`BASE` DeepGEMM FP8** | `4096×12288×3072` | `2.907 ms` | `106.4 TFLOPS` | `1×128 × 128×128` block-scaled |
+| **`L01` DeepGEMM Bias+SiLU** | `4096×12288×3072` | `3.375 ms` | `91.6 TFLOPS` | `rel_L2 = 0.00166` |
+| **`L02` DeepGEMM AdaLN+Residual** | `4096×3072×3072` | `0.906 ms` | `85.3 TFLOPS` | `rel_L2 = 0.00164` |
+| **`L06` DeepGEMM SwiGLU+H128→FP8** | `4096×8192×3072` | `5.839 ms` | `70.6 TFLOPS` | Dual-GEMM, `rel_L2 = 0.0260` |
+| **`L13` DeepGEMM QKV-SagePrep** | `4096×9216×3072` | `2.662 ms` | `87.1 TFLOPS` | `Q_relL2 = 0.00653, V_relL2 = 0.02515` |
 
 ### 6. Decode Kernels: `L14` Split-KV, `L15` Decode GEMV, & `L16` VAE GroupNorm+SiLU
 
-- **`L14` GQA-Shared Split-KV FlashDecoding (`benchmarks/bench_flash_decoding.cpp`, `Sq=1, D=128`):**
-  - `B=1, GQA 32:8, S=16K`: `0.248 ms` BF16 (`270.7 GB/s`) / **`0.208 ms`** INT8-K/FP8-V (`28.2×` vs our naive single-CTA non-split BF16 reference `5.85 ms`).
-  - `B=1, GQA 32:8, S=32K`: `0.523 ms` BF16 (`256.6 GB/s`) / **`0.397 ms`** INT8-K/FP8-V (`32.9×` vs our naive single-CTA reference `13.05 ms`).
-- **`L15` Decode GEMV (`benchmarks/bench_gemv_decode.cpp`, `M=1, N=12288, K=4096`):**
-  - **BF16 GEMV (100 MB, cold L3):** `0.320 ms` (`315 GB/s`, `1.21×` vs `smallM_32` WMMA).
-  - **DeepGEMM FP8 GEMV (50 MB, partial L3):** `0.114 ms` (`443 GB/s` effective with L3 reuse, `2.81×` vs BF16).
-  - **NVFP4 `1×16` GEMV (28 MB, L3-resident inside 32 MB L3):** `0.063 ms` (`451 GB/s` L3-warm, `5.09×` vs BF16). *For cold-L3 GDDR6 bandwidth across >32 MB working sets, see Section 7 below (`256–295 GB/s`).*
-- **`L16` Fused FP16 VAE `GroupNorm(G=32)+SiLU` (`benchmarks/bench_vae_groupnorm.cpp`):**
-  - `128×128` (`C=512`): `0.876 ms → 0.075 ms` (`11.6×`, L3-resident) | `512×512` (`C=256`): `6.02 ms → 1.38 ms` (`4.37×`, `292 GB/s`) | `1024×1024` (`C=128`): `12.15 ms → 2.76 ms` (`4.40×`, `292 GB/s`, `58.5 dB` SQNR vs FP32).
+- **`L14` GQA-Shared Split-KV FlashDecoding (`bench_flash_decoding`, `Sq=1, D=128`):**
+  - `B=1, GQA 32:8, S=16K`: `0.257 ms` BF16 (`261.0 GB/s`, `22.87×`) / **`0.212 ms`** INT8-K/FP8-V (`27.79×` vs our naive single-CTA non-split BF16 reference `5.878 ms`).
+  - `B=1, GQA 32:8, S=32K`: `0.524 ms` BF16 (`256.0 GB/s`, `24.75×`) / **`0.423 ms`** INT8-K/FP8-V (`30.66×` vs our naive single-CTA reference `12.976 ms`).
+- **`L15` Decode GEMV (`bench_gemv_decode`, `N=12288, K=4096`):**
+  - `M=1` **BF16 GEMV (100 MB, cold L3):** `0.319 ms` (`315.9 GB/s`, `1.21×` vs `smallM_32` WMMA).
+  - `M=1` **DeepGEMM FP8 GEMV (50 MB, partial L3):** `0.110 ms` (`456.0 GB/s` with L3 reuse, `2.89×` vs BF16 GEMV).
+  - `M=1` **NVFP4 `1×16` GEMV (28 MB, L3-resident inside 32 MB L3):** `0.047 ms` (`608.2 GB/s` L3-warm, `6.85×` vs BF16 GEMV).
+  - `M=1` **Fused Dual-GEMV SwiGLU (200 / 100 / 56 MB, all > 32 MB cold L3):** `BF16 = 0.645 ms (311.9 GB/s)` | `DeepFP8 = 0.322 ms (312.3 GB/s)` | `NVFP4 = 0.185 ms (305.3 GB/s)`.
+  - *Slow case (`M=8` DeepFP8 GEMV):* `0.229 ms` (`0.70×` vs `smallM_32` WMMA `0.160 ms`) — at `M >= 8`, WMMA is faster than GEMV.
+- **`L16` Fused FP16/BF16 VAE `GroupNorm(G=32)+SiLU` (`bench_vae_groupnorm`):**
+  - `128×128` (`C=512`): `0.760 ms → 0.058 ms` (`13.10×`, L3-resident) | `512×512` (`C=256`): `6.067 ms → 1.372 ms` (`4.42×`, `293.6 GB/s`) | `1024×1024` (`C=128`): `12.115 ms → 2.754 ms` (`4.40×`, `292.4 GB/s`, `58.5 dB` SQNR vs FP32).
 
 ### 7. Experimental: LLM & Sparse MoE Kernels (`L17 / L17b` `Inkling-2-Mini` 26.4B)
 
-> **Experimental status:** CrimsonRT's primary focus is Diffusion (DiT + VAE). The Sparse MoE kernels (`L09`, `L10`, `L17/L17b`) and `Inkling-2-Mini` loader are provided as experimental bare-metal building blocks for LLM engines.
+> **Experimental status:** CrimsonRT's primary focus is Diffusion (DiT + VAE). The Sparse MoE kernels (`L09`, `L10`, `L17/L17b`) and `Inkling-2-Mini` loader are provided as experimental bare-metal building blocks.
 
 - **Real-Weights End-to-End HF Run (`python/run_inkling2.py` on RX 9060 XT 16 GB):**
   - Streams a **53.5 GB full-precision BF16** `Inkling-2-Mini` (26.4B / 3.4B active, 3× Looped Core, 128-expert Top-8) checkpoint layer-by-layer (`pread`, `< 5.1 GB` system RAM) into **`15.0 GB` VRAM** (`16.38 GB` peak, all 24 MoE layers quantized to Per-Token Four-Over-Six NVFP4 + 145 DeepGEMM FP8 linears + exact Softcapped SwiGLU `4.0 / 25.0`).
-  - Generates coherent reasoning text end-to-end via `transformers` `model.generate()` at **`4.7 tok/s`** (`210 ms/tok` — ~95% of E2E latency is HuggingFace eager Python overhead from `causal_conv1d_update` Python fallbacks and 48 looped layers without HIP Graphs).
-- **Cold-L3 Kernel-Level Backbone Projection (`python/bench_inkling2_e2e.py`, >32 MB distinct weight banks):**
-  - Sums only the 48 MoE + GQA projection kernels (`44×NVFP4 + 4×MXFP8 + 48×AttnProj`); excludes attention, routers, norms, `causal_conv1d`, `lm_head`, and assumes 100% speculative draft acceptance for `M=4/8`:
-
-| Mode (`17_inkling2_moe_nvfp4_mxfp8.hpp`) | Cold-L3 NVFP4 MoE | Cold-L3 MXFP8 MoE | GQA AttnProj | Projected 48L MoE-Only | Projected 48L MoE+AttnProj |
-|---|---:|---:|---:|---:|---:|
-| **`M=1` Direct (`L17`)** | `0.140 ms` (`256 GB/s`) | `0.223 ms` (`295 GB/s`) | `0.056 ms` | `7.07 ms` (`141 tok/s`) | `9.77 ms` (`102 tok/s`) |
-| **`M=4` Grouped (`L17b`, 17/32 uniq)** | `0.341 ms` | `0.525 ms` | `0.087 ms` | `17.11 ms` (`234 tok/s`) | `21.29 ms` (`188 tok/s`) |
-| **`M=8` Grouped (`L17b`, 32/64 uniq)** | `0.647 ms` | `0.997 ms` | `0.119 ms` | `32.47 ms` (`246 tok/s`) | `38.19 ms` (`210 tok/s`) |
+  - Measured end-to-end generation speed via `transformers` `model.generate()`: **`4.7 tok/s`** (`210 ms/tok`).
 
 ---
 
 ## Quick Start
 
-### Install & One-Command Benchmark
+### Install & Reproducible Benchmarks
 ```bash
 # 1. Install PyTorch extension (auto-detects gfx1200; override with RDNA4_GPU_TARGET=gfx1201)
 pip install -e . --no-build-isolation
 
-# 2. Reproduce full silicon benchmark suite & save raw log (great for RX 9070 XT gfx1201 reports!)
+# 2. Reproduce all 10 C++ benchmarks + PyTorch ops & save raw log (great for RX 9070 XT gfx1201 reports!)
 ./scripts/run_benchmarks.sh
 
-# 3. Run Standalone Examples
+# 3. Reproduce Qwen-Image-2.1-Turbo E2E benchmark log (requires Qwen/Qwen-Image-2.1-Turbo weights)
+./scripts/run_qwen_e2e_bench.sh
+
+# 4. Run Standalone Examples
 python examples/01_qwen_image_21_turbo.py    # 1024x1024 Qwen-Image-2.1-Turbo on 16 GB VRAM
 python examples/03_dropin_linear_and_sage.py
 python examples/02_inkling2_mini_26b.py      # Experimental: 26.4B Inkling-2-Mini in 15 GB VRAM
@@ -217,9 +228,9 @@ with torch.no_grad():
     prompt_embeds, prompt_embeds_mask, _ = pipe_te.encode_prompt(prompt=prompt, device=torch.device("cpu"))
 del pipe_te; gc.collect()
 
-# 2. Load DiT + VAE only, optimize with CrimsonRT, enable VAE tiling, and move to GPU
+# 2. Load DiT + VAE only, optimize with CrimsonRT (defaults to BF16+L16b VAE), enable tiling, move to GPU
 pipe = QwenImage21Pipeline.from_pretrained(repo, text_encoder=None, dtype=torch.bfloat16)
-r4.optimize_qwen_image_21_pipeline(pipe, mode="deepgemm_fp8", use_sage_attn=True, vae_dtype=torch.bfloat16)
+r4.optimize_qwen_image_21_pipeline(pipe, mode="deepgemm_fp8", use_sage_attn=True)
 pipe.vae.enable_tiling()
 pipe.to("cuda")
 
