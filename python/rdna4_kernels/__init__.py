@@ -27,6 +27,7 @@ from .inkling2 import (
     RDNA4Inkling2MXFP8MoE,
     inkling2_logical_layer_schedule,
     inkling2_vram_footprint_gb,
+    load_inkling2_rdna4,
 )
 
 quantize_act_deepgemm_fp8    = _ops.quantize_act_deepgemm_fp8
@@ -105,4 +106,5 @@ __all__ = [
     "RDNA4Inkling2MXFP8MoE",
     "inkling2_logical_layer_schedule",
     "inkling2_vram_footprint_gb",
+    "load_inkling2_rdna4",
 ]

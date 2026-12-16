@@ -1,13 +1,26 @@
 # `rdna4_kernels` — Zero-Spill HIP/ROCm GEMM & Mega-Fusion Library for AMD RDNA 4 (`gfx1200` / `gfx1201`)
 
 [![Architecture](https://img.shields.io/badge/AMD-RDNA%204%20(gfx1200%20%2F%20gfx1201)-red)]()
-[![ROCm](https://img.shields.io/badge/ROCm-7.1%2B%20%2F%20HIP%20C%2B%2B17-blue)]()
+[![ROCm](https://img.shields.io/badge/ROCm-7.1%2B%20%2F%20HIP%20C%2B%2B20-blue)]()
 [![Zero Spill](https://img.shields.io/badge/VGPR%20Spills-0%20%2F%20498%20Kernels-brightgreen)]()
+[![Release](https://img.shields.io/badge/Release-v0.1.0-orange)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A **header-only**, **100% zero-VGPR-spill** HIP/ROCm kernel library built specifically for **AMD RDNA 4 GPUs** (Radeon RX 9060 XT `gfx1200`, RX 9070 / 9070 XT `gfx1201`).
+A **header-only**, **100% zero-VGPR-spill**, **zero-Triton** bare-metal HIP/ROCm kernel library + PyTorch engine built specifically for **AMD RDNA 4 GPUs** (Radeon RX 9060 XT `gfx1200`, RX 9070 / 9070 XT `gfx1201`).
 
 Designed from the ground up around RDNA 4's exact hardware constraints (**Wave32 WMMA**, **no Hopper-style async TMA**, **1536 VGPRs/SIMD**, **128 KB LDS/WGP**, **320 GB/s GDDR6**), every fusion eliminates expensive intermediate VRAM round-trips by reusing freed GEMM LDS via `__shared__ union` and executing reductions/rotations/quantization directly in Wave32 registers.
+
+---
+
+## Why `rdna4_kernels`? (2026 ROCm / RDNA 4 Competitive Comparison)
+
+| Stack / Library | Target Arch | Engine | DeepGEMM `1×128` FP8 | NVFP4 (`4/6` Per-Tok) | Full-Block DiT Fusion | Native MoE Decode (`NVFP4`+`MXFP8`) | Verified RDNA 4 E2E Speedup |
+|---|---|---|---|---|---|---|---|
+| **AMD ROCm (`CK` / `hipBLASLt` / `AITER`)** | CDNA (`gfx942`/`950`) first; `gfx120x` experimental | ASM (CDNA) + Triton (RDNA 4) | Triton fallback / patches | No (basic MXFP4 only in ROCm 10.2+) | No | CDNA-first | Baseline (`1.0×`, `40–66T` BF16) |
+| **`SageAttention-RDNA4` / PR #368** | `gfx1200` / `gfx1201` | HIP + Triton | No | No | **Attention-only** | No | `1.5–3×` attn, only **`5–14%` E2E step** |
+| **`deepseek-ai/DeepGEMM` & `TensorRT-LLM`** | NVIDIA `SM90`/`SM100` only | CUDA / PTX (TMA) | CUDA-only | Blackwell-only | Partial | CUDA-only | **Does not run on AMD** |
+| **`rdna4-wmma-guide`** | `gfx1201` (64 CU) | HIP | No | `40.8T` / 64 CU (`0.64 T/CU`) | No | No | Reference micro-kernels only |
+| **`rdna4_kernels` (`v0.1.0`)** | **Native `gfx1200` & `gfx1201`** | **100% Pure HIP C++ (0 Triton, 0 spills)** | **`95 TFLOPS`** | **`71 TFLOPS`** (`2.22 T/CU` — **`3.5×` denser!**) | **Full block, 0 PyTorch compute ops** (`L13→L12→MLP→L16b`) | **Native `L17/L17b`** (`102–209 tok/s` Cold-L3!) | **`1.98×`** vs AOTriton / **`11.1×`** vs BF16+FP32 (`8.58s`, `0.9634 SSIM`) |
 
 ---
 
@@ -248,23 +261,27 @@ rdna4_kernels/
 
 ## Quick Start
 
-### Build & Run Benchmarks
+### Install & Run (`pip install -e . --no-build-isolation`)
 ```bash
-# Using CMake
+# 1. Install PyTorch extension (auto-detects gfx1200 / gfx1201 and audits 0 VGPR spills!)
+pip install -e . --no-build-isolation
+# (Optional override: RDNA4_GPU_TARGET=gfx1201 pip install -e . --no-build-isolation)
+
+# 2. Verify all PyTorch kernels (DeepGEMM, Per-Token NVFP4, SageAttention-2++, L16 VAE)
+python python/rdna4_kernels/test_ops.py
+python python/bench_inkling2_e2e.py
+
+# 3. Run Ready-to-Use Examples
+python examples/01_qwen_image_21_turbo.py    # 8.58s 1024x1024 Qwen-Image-2.1-Turbo (0.9634 SSIM)
+python examples/02_inkling2_mini_26b.py     # 26.4B Inkling-2-Mini streamed into 14.6 GB VRAM
+python examples/03_dropin_linear_and_sage.py
+
+# 4. Build C++ Header-Only Benchmark Suite (CMake)
 cmake -B build -DRDNA4_GPU_TARGET=gfx1200
 cmake --build build
-
 ./build/bench_all_fusions       # L01–L06 (18 tests)
 ./build/bench_advanced_fusions  # L07–L11 (13 tests)
-./build/bench_quant_accuracy    # FP32 vs BF16 vs DeepGEMM vs NVFP4 accuracy
-
-# Build PyTorch C++/HIP Extension (_rdna4_ops: 141 kernels, 0 VGPR spills)
-python python/build_ext.py
-PYTHONPATH=python python python/rdna4_kernels/test_ops.py
-
-# End-to-End Qwen-Image 2.1 Benchmark (DiT + VAE)
-MIOPEN_FIND_MODE=FAST TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 \
-  PYTHONPATH=python python python/bench_qwen_image_21.py
+./build/bench_inkling2_moe      # L17/L17b NVFP4 + MXFP8 Direct & Grouped DSpark MTP
 ```
 
 ### PyTorch / Diffusers Usage Example (`Qwen-Image-2.1-Turbo` 8-Step & Base)

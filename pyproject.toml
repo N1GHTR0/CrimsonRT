@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rdna4-kernels"
+version = "0.1.0"
+description = "Zero-Spill Bare-Metal HIP/ROCm GEMM, SageAttention-2++, & MoE Mega-Fusion Library for AMD RDNA 4 (gfx1200 / gfx1201)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+keywords = [
+    "rocm", "hip", "amd", "rdna4", "gfx1200", "gfx1201",
+    "fp8", "deepgemm", "nvfp4", "mxfp8", "sageattention", "flashattention", "moe", "diffusion", "llm",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "torch>=2.6.0",
+]
+
+[project.optional-dependencies]
+diffusion = ["diffusers>=0.36.0", "transformers>=5.0.0", "accelerate>=1.0.0", "safetensors>=0.4.0", "pillow"]
+llm = ["transformers>=5.20.0", "safetensors>=0.4.0", "accelerate>=1.0.0"]
+
+[tool.setuptools]
+package-dir = { "" = "python" }
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["rdna4_kernels*"]

@@ -31,6 +31,21 @@ __device__ __forceinline__ float ue8m0_to_f32(uint8_t e) {
     return f;
 }
 
+// Exact Inkling-2-Mini Softcapped SwiGLU:
+//   When gate_cap > 0 & up_cap > 0:
+//     (gate_cap * tanh(g / gate_cap)) * sigmoid(g) * (up_cap * tanh(u / up_cap))
+//   Otherwise standard Act(g) * u.
+template <Activation ACT>
+__device__ __forceinline__ float apply_moe_swiglu(float g, float u, float gate_cap, float up_cap) {
+    if (gate_cap > 0.0f && up_cap > 0.0f) {
+        float sg = gate_cap * tanhf(g / gate_cap);
+        float sig = 1.0f / (1.0f + expf(-g));
+        float su = up_cap * tanhf(u / up_cap);
+        return sg * sig * su;
+    }
+    return apply_act<ACT>(g) * u;
+}
+
 // ============================================================================
 // 1. NVFP4 Single-Launch MoE Gate+Up+SwiGLU (M tokens x TOPK experts)
 //    W13_fp4: [E, 2*N, K/2] (rows [0..N) = Gate, rows [N..2N) = Up)
@@ -48,7 +63,8 @@ void moe_decode_w13_swiglu_nvfp4_kernel(
     const float*   __restrict__ gscale_w13, // [E] optional (nullptr -> 1.0f)
     uint16_t*      __restrict__ H_out,      // [M, TOPK, N] BF16
     int M, int TOPK, int N, int K, float gscale_x,
-    const float*   __restrict__ scaleX_tok = nullptr) {
+    const float*   __restrict__ scaleX_tok = nullptr,
+    float gate_cap = 0.0f, float up_cap = 0.0f) {
     int wid  = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int n    = blockIdx.x * 8 + wid;
@@ -88,7 +104,7 @@ void moe_decode_w13_swiglu_nvfp4_kernel(
     float g = wave32_sum(accG) * gs;
     float u = wave32_sum(accU) * gs;
     if (lane == 0) {
-        H_out[(size_t)mk * N + n] = float_to_bf16_rn(apply_act<ACT>(g) * u);
+        H_out[(size_t)mk * N + n] = float_to_bf16_rn(apply_moe_swiglu<ACT>(g, u, gate_cap, up_cap));
     }
 }
 
@@ -160,7 +176,8 @@ void moe_decode_w13_swiglu_mxfp8_kernel(
     const uint8_t* __restrict__ W13_fp8,    // [E, 2*N, K] E4M3
     const uint8_t* __restrict__ sW13_ue8m0, // [E, 2*N, K/32] ue8m0
     uint16_t*      __restrict__ H_out,      // [M, TOPK, N] BF16
-    int M, int TOPK, int N, int K) {
+    int M, int TOPK, int N, int K,
+    float gate_cap = 0.0f, float up_cap = 0.0f) {
     int wid  = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int n    = blockIdx.x * 8 + wid;
@@ -210,7 +227,7 @@ void moe_decode_w13_swiglu_mxfp8_kernel(
     float g = wave32_sum(accG);
     float u = wave32_sum(accU);
     if (lane == 0) {
-        H_out[(size_t)mk * N + n] = float_to_bf16_rn(apply_act<ACT>(g) * u);
+        H_out[(size_t)mk * N + n] = float_to_bf16_rn(apply_moe_swiglu<ACT>(g, u, gate_cap, up_cap));
     }
 }
 
@@ -396,7 +413,8 @@ void moe_spec_w13_swiglu_nvfp4_kernel(
     const float*   __restrict__ gscale_w13, // [E] optional
     uint16_t*      __restrict__ H_out,      // [M*TOPK, N] BF16
     int TOPK, int N, int K, float gscale_x,
-    const float*   __restrict__ scaleX_tok = nullptr) {
+    const float*   __restrict__ scaleX_tok = nullptr,
+    float gate_cap = 0.0f, float up_cap = 0.0f) {
     int u = blockIdx.y;
     if (u >= d_num[0]) return;
     int wid  = threadIdx.x >> 5;
@@ -432,7 +450,7 @@ void moe_spec_w13_swiglu_nvfp4_kernel(
         }
         float gs = (scaleX_tok ? (scaleX_tok[m0] * gscale_x) : gscale_x) * gw;
         float g = wave32_sum(accG0) * gs, u_val = wave32_sum(accU0) * gs;
-        if (lane == 0) H_out[(size_t)mk0 * N + n] = float_to_bf16_rn(apply_act<ACT>(g) * u_val);
+        if (lane == 0) H_out[(size_t)mk0 * N + n] = float_to_bf16_rn(apply_moe_swiglu<ACT>(g, u_val, gate_cap, up_cap));
         return;
     }
 
@@ -473,7 +491,7 @@ void moe_spec_w13_swiglu_nvfp4_kernel(
                 float gs = (scaleX_tok ? (scaleX_tok[ms[j]] * gscale_x) : gscale_x) * gw;
                 float g = wave32_sum(accG[j]) * gs;
                 float u_val = wave32_sum(accU[j]) * gs;
-                if (lane == 0) H_out[(size_t)mks[j] * N + n] = float_to_bf16_rn(apply_act<ACT>(g) * u_val);
+                if (lane == 0) H_out[(size_t)mks[j] * N + n] = float_to_bf16_rn(apply_moe_swiglu<ACT>(g, u_val, gate_cap, up_cap));
             }
         }
     };
@@ -585,7 +603,8 @@ void moe_spec_w13_swiglu_mxfp8_kernel(
     const uint8_t* __restrict__ W13_fp8,
     const uint8_t* __restrict__ sW13_ue8m0,
     uint16_t*      __restrict__ H_out,
-    int TOPK, int N, int K) {
+    int TOPK, int N, int K,
+    float gate_cap = 0.0f, float up_cap = 0.0f) {
     int u = blockIdx.y;
     if (u >= d_num[0]) return;
     int wid  = threadIdx.x >> 5;
@@ -649,7 +668,7 @@ void moe_spec_w13_swiglu_mxfp8_kernel(
         float g = wave32_sum(accG[j]);
         float u_val = wave32_sum(accU[j]);
         if (lane == 0) {
-            H_out[(size_t)mks[j] * N + n] = float_to_bf16_rn(apply_act<ACT>(g) * u_val);
+            H_out[(size_t)mks[j] * N + n] = float_to_bf16_rn(apply_moe_swiglu<ACT>(g, u_val, gate_cap, up_cap));
         }
     }
 }
@@ -735,10 +754,11 @@ inline void moe_decode_w13_swiglu_nvfp4(
     const uint8_t* X_fp4, const uint8_t* sX, const int32_t* topk_ids,
     const uint8_t* W13_fp4, const uint8_t* sW13, const float* gscale_w13,
     uint16_t* H_out, int M, int TOPK, int N, int K, float gscale_x = 1.0f,
-    hipStream_t stream = 0, const float* scaleX_tok = nullptr) {
+    hipStream_t stream = 0, const float* scaleX_tok = nullptr,
+    float gate_cap = 0.0f, float up_cap = 0.0f) {
     dim3 grid((N + 7) / 8, M * TOPK);
     detail::moe_decode_w13_swiglu_nvfp4_kernel<ACT><<<grid, 256, 0, stream>>>(
-        X_fp4, sX, topk_ids, W13_fp4, sW13, gscale_w13, H_out, M, TOPK, N, K, gscale_x, scaleX_tok);
+        X_fp4, sX, topk_ids, W13_fp4, sW13, gscale_w13, H_out, M, TOPK, N, K, gscale_x, scaleX_tok, gate_cap, up_cap);
 }
 
 inline void moe_decode_w2_accum_nvfp4(
@@ -765,10 +785,11 @@ inline void moe_spec_w13_swiglu_nvfp4(
     const int32_t* d_num, const int32_t* d_uexp, const int32_t* d_ucnt, const int32_t* d_umk,
     const uint8_t* W13_fp4, const uint8_t* sW13, const float* gscale_w13,
     uint16_t* H_out, int M, int TOPK, int N, int K, float gscale_x = 1.0f,
-    hipStream_t stream = 0, const float* scaleX_tok = nullptr) {
+    hipStream_t stream = 0, const float* scaleX_tok = nullptr,
+    float gate_cap = 0.0f, float up_cap = 0.0f) {
     dim3 grid((N + 7) / 8, M * TOPK);
     detail::moe_spec_w13_swiglu_nvfp4_kernel<ACT><<<grid, 256, 0, stream>>>(
-        X_fp4, sX, d_num, d_uexp, d_ucnt, d_umk, W13_fp4, sW13, gscale_w13, H_out, TOPK, N, K, gscale_x, scaleX_tok);
+        X_fp4, sX, d_num, d_uexp, d_ucnt, d_umk, W13_fp4, sW13, gscale_w13, H_out, TOPK, N, K, gscale_x, scaleX_tok, gate_cap, up_cap);
 }
 
 inline void moe_spec_w2_accum_nvfp4(
@@ -791,10 +812,11 @@ inline void moe_spec_w13_swiglu_mxfp8(
     const uint8_t* X_fp8, const uint8_t* sX_ue8m0,
     const int32_t* d_num, const int32_t* d_uexp, const int32_t* d_ucnt, const int32_t* d_umk,
     const uint8_t* W13_fp8, const uint8_t* sW13_ue8m0,
-    uint16_t* H_out, int M, int TOPK, int N, int K, hipStream_t stream = 0) {
+    uint16_t* H_out, int M, int TOPK, int N, int K, hipStream_t stream = 0,
+    float gate_cap = 0.0f, float up_cap = 0.0f) {
     dim3 grid((N + 7) / 8, M * TOPK);
     detail::moe_spec_w13_swiglu_mxfp8_kernel<ACT><<<grid, 256, 0, stream>>>(
-        X_fp8, sX_ue8m0, d_num, d_uexp, d_ucnt, d_umk, W13_fp8, sW13_ue8m0, H_out, TOPK, N, K);
+        X_fp8, sX_ue8m0, d_num, d_uexp, d_ucnt, d_umk, W13_fp8, sW13_ue8m0, H_out, TOPK, N, K, gate_cap, up_cap);
 }
 
 inline void moe_spec_w2_accum_mxfp8(
@@ -815,10 +837,11 @@ template <Activation ACT = Activation::SiLU>
 inline void moe_decode_w13_swiglu_mxfp8(
     const uint8_t* X_fp8, const uint8_t* sX_ue8m0, const int32_t* topk_ids,
     const uint8_t* W13_fp8, const uint8_t* sW13_ue8m0,
-    uint16_t* H_out, int M, int TOPK, int N, int K, hipStream_t stream = 0) {
+    uint16_t* H_out, int M, int TOPK, int N, int K, hipStream_t stream = 0,
+    float gate_cap = 0.0f, float up_cap = 0.0f) {
     dim3 grid((N + 7) / 8, M * TOPK);
     detail::moe_decode_w13_swiglu_mxfp8_kernel<ACT><<<grid, 256, 0, stream>>>(
-        X_fp8, sX_ue8m0, topk_ids, W13_fp8, sW13_ue8m0, H_out, M, TOPK, N, K);
+        X_fp8, sX_ue8m0, topk_ids, W13_fp8, sW13_ue8m0, H_out, M, TOPK, N, K, gate_cap, up_cap);
 }
 
 inline void moe_decode_w2_accum_mxfp8(

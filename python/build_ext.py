@@ -10,17 +10,32 @@ from torch.utils.cpp_extension import include_paths, library_paths
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC  = os.path.join(ROOT, "csrc", "rdna4_ops.hip")
 OUT  = os.path.join(ROOT, "python", "rdna4_kernels", f"_rdna4_ops{sysconfig.get_config_var('EXT_SUFFIX')}")
-ARCH = os.environ.get("RDNA4_GPU_TARGET", "gfx1200")
+def detect_rdna4_arch() -> str:
+    env_arch = os.environ.get("RDNA4_GPU_TARGET") or os.environ.get("PYTORCH_ROCM_ARCH")
+    if env_arch:
+        return env_arch
+    try:
+        if torch.cuda.is_available():
+            gcn = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
+            arch = gcn.split(":")[0].strip()
+            if arch.startswith("gfx12"):
+                return arch
+    except Exception:
+        pass
+    return "gfx1200"
 
-def build():
-    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+ARCH = detect_rdna4_arch()
+
+def build(out_path: str = OUT):
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
     incs = [os.path.join(ROOT, "include"), sysconfig.get_path("include")] + include_paths()
     libs = library_paths()
     abi  = int(torch._C._GLIBCXX_USE_CXX11_ABI)
 
+    arches = [a.strip() for a in ARCH.replace(";", ",").split(",") if a.strip()]
     cmd = [
         "hipcc", "-shared", "-fPIC", "-O3", "-std=c++20",
-        f"--offload-arch={ARCH}",
+        *[f"--offload-arch={a}" for a in arches],
         "-D__HIP_PLATFORM_AMD__=1",
         "-DUSE_ROCM=1",
         f"-D_GLIBCXX_USE_CXX11_ABI={abi}",
@@ -33,9 +48,9 @@ def build():
     for p in libs:
         cmd.append(f"-L{p}")
         cmd.append(f"-Wl,-rpath,{p}")
-    cmd += ["-lc10", "-lc10_hip", "-ltorch", "-ltorch_cpu", "-ltorch_hip", "-ltorch_python", "-o", OUT]
+    cmd += ["-lc10", "-lc10_hip", "-ltorch", "-ltorch_cpu", "-ltorch_hip", "-ltorch_python", "-o", out_path]
 
-    print(f"Building {OUT} for {ARCH} (CXX11_ABI={abi})...")
+    print(f"Building {out_path} for {','.join(arches)} (CXX11_ABI={abi})...")
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         print(r.stderr)
@@ -52,10 +67,11 @@ def build():
             sz = int(line.split("ScratchSize [bytes/lane]:")[-1].strip().split()[0])
             if sz > 0:
                 spills.append((fn, sz))
-    print(f"Built {OUT}: {total} HIP kernels compiled, {len(spills)} VGPR spills!")
+    print(f"Built {out_path}: {total} HIP kernels compiled, {len(spills)} VGPR spills!")
     if spills:
         for f, s in spills:
             print(f"  WARNING SPILL: {f} -> {s} B/lane")
+    return out_path
 
 if __name__ == "__main__":
     build()

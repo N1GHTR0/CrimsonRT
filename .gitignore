@@ -4,6 +4,7 @@ __pycache__/
 *.pyc
 *.so
 *.egg-info/
+dist/
 *.log
 *.o
 *.out
