@@ -2,13 +2,12 @@
 
 ## [0.1.0] — 2026-12-16
 
-First public release of **`rdna4_kernels`** — a header-only, 100% zero-VGPR-spill bare-metal HIP/ROCm C++20 kernel library and PyTorch extension (`_rdna4_ops`) purpose-built for **AMD RDNA 4 (`gfx1200` / `gfx1201`)**.
+First public release of **CrimsonRT** (`rdna4_kernels`) — a header-only, zero-Triton bare-metal HIP/ROCm C++20 kernel fusion library and PyTorch inference runtime built for **AMD RDNA 4 (`gfx1200` / `gfx1201`)**.
 
 ### Highlights
-- **498 / 498 Compiler-Verified Zero-VGPR-Spill Kernels** (`ScratchSize [bytes/lane]: 0` verified across every benchmark & PyTorch op via `-Rpass-analysis=kernel-resource-usage`).
-- **Base GEMMs (`gemm_base.hpp`):**
-  - BF16 WMMA (`~75 TFLOPS`), OCP FP8 (`109–117 TFLOPS`), DeepGEMM `1×128 × 128×128` Block-Scaled FP8 (`95 TFLOPS`), and NVFP4 `1×16` E2M1 + E4M3 + Four-Over-Six (`4/6`) MAE + Per-Token `scaleA_tok[M]` (`71 TFLOPS` on 32-CU RX 9060 XT).
-- **17 Fusion Levels (`L01–L17b`):**
+- **Tilewise & Micro-Block Scaled GEMMs (`gemm_base.hpp`):**
+  - BF16 WMMA (`~75 TFLOPS`), OCP FP8 (`109–117 TFLOPS`), Tilewise DeepGEMM `1×128 × 128×128` Block-Scaled FP8 (`95 TFLOPS`), and Per-Token Four-Over-Six (`4/6`) NVFP4 `1×16` (`71 TFLOPS` on 32-CU RX 9060 XT).
+- **17 Bare-Metal Kernel Fusion Levels (`L01–L17b`, 498 compiled kernels):**
   - `L01–L08`: Bias+Act, AdaLN-Zero Residual (Unit/PerChannel/PerToken), Dual-GEMM SwiGLU/GEGLU, 4-in-1 Pre-GEMM Norm+FWHT+Quant, QKV+QK-RMSNorm+RoPE+FWHT, Gated DeltaNet (`Qwen4-35B-A3B`), FlashAttn FP8 Prep.
   - `L09–L10`: 4-in-1 MoE Router+TopK (`E=128/256`) & Single-Launch Grouped MoE Expert SwiGLU.
   - `L11–L14`: Register-Q FlashAttention-2, Turbo SageAttention-2++ (INT8 QK + K-Smooth + H128 + FP8 V, direct BSHD-FP8 output), 7-in-1 `L13` QKV-SagePrep with permutation-invariant suffix KV caching, and `L14` GQA-Shared Split-KV FlashDecoding.

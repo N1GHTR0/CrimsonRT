@@ -1,26 +1,26 @@
-# `rdna4_kernels` — Zero-Spill HIP/ROCm GEMM & Mega-Fusion Library for AMD RDNA 4 (`gfx1200` / `gfx1201`)
+# CrimsonRT — Bare-Metal HIP/ROCm Kernel Fusion & Inference Runtime for AMD RDNA 4 (`gfx1200` / `gfx1201`)
 
 [![Architecture](https://img.shields.io/badge/AMD-RDNA%204%20(gfx1200%20%2F%20gfx1201)-red)]()
 [![ROCm](https://img.shields.io/badge/ROCm-7.1%2B%20%2F%20HIP%20C%2B%2B20-blue)]()
-[![Zero Spill](https://img.shields.io/badge/VGPR%20Spills-0%20%2F%20498%20Kernels-brightgreen)]()
+[![Fusions](https://img.shields.io/badge/Kernel%20Fusions-17%20Levels%20(L01--L17b)-brightgreen)]()
 [![Release](https://img.shields.io/badge/Release-v0.1.0-orange)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A **header-only**, **100% zero-VGPR-spill**, **zero-Triton** bare-metal HIP/ROCm kernel library + PyTorch engine built specifically for **AMD RDNA 4 GPUs** (Radeon RX 9060 XT `gfx1200`, RX 9070 / 9070 XT `gfx1201`).
+**CrimsonRT** (`rdna4_kernels`) is a **header-only**, **zero-Triton** bare-metal HIP/ROCm C++20 kernel fusion library and PyTorch inference runtime built specifically for **AMD RDNA 4 GPUs** (Radeon RX 9060 XT `gfx1200`, RX 9070 / 9070 XT `gfx1201`).
 
-Designed from the ground up around RDNA 4's exact hardware constraints (**Wave32 WMMA**, **no Hopper-style async TMA**, **1536 VGPRs/SIMD**, **128 KB LDS/WGP**, **320 GB/s GDDR6**), every fusion eliminates expensive intermediate VRAM round-trips by reusing freed GEMM LDS via `__shared__ union` and executing reductions/rotations/quantization directly in Wave32 registers.
+Built around RDNA 4's exact hardware execution model (**Wave32 WMMA**, **128 KB LDS/WGP**, **320 GB/s GDDR6**), CrimsonRT combines **tilewise block-scaled FP8 (`1×128 × 128×128` DeepGEMM)**, **per-token Four-Over-Six NVFP4 (`1×16`)**, **OCP MXFP8 (`ue8m0`)**, **Turbo SageAttention-2++**, and **17 levels of epilogue/mega-kernel fusions** that eliminate intermediate VRAM round-trips by aliasing GEMM LDS via `__shared__ union` and executing norms, RoPE, FWHT Hadamard rotations, SwiGLU, Top-K routing, and dynamic quantization directly in Wave32 registers.
 
 ---
 
-## Why `rdna4_kernels`? (2026 ROCm / RDNA 4 Competitive Comparison)
+## Why CrimsonRT? (2026 ROCm / RDNA 4 Competitive Comparison)
 
-| Stack / Library | Target Arch | Engine | DeepGEMM `1×128` FP8 | NVFP4 (`4/6` Per-Tok) | Full-Block DiT Fusion | Native MoE Decode (`NVFP4`+`MXFP8`) | Verified RDNA 4 E2E Speedup |
+| Stack / Library | Target Arch | Engine | Tilewise FP8 (`1×128`) | NVFP4 (`4/6` Per-Tok) | Full-Block DiT Fusion | Native MoE Decode (`NVFP4`+`MXFP8`) | Verified RDNA 4 E2E Speedup |
 |---|---|---|---|---|---|---|---|
 | **AMD ROCm (`CK` / `hipBLASLt` / `AITER`)** | CDNA (`gfx942`/`950`) first; `gfx120x` experimental | ASM (CDNA) + Triton (RDNA 4) | Triton fallback / patches | No (basic MXFP4 only in ROCm 10.2+) | No | CDNA-first | Baseline (`1.0×`, `40–66T` BF16) |
 | **`SageAttention-RDNA4` / PR #368** | `gfx1200` / `gfx1201` | HIP + Triton | No | No | **Attention-only** | No | `1.5–3×` attn, only **`5–14%` E2E step** |
 | **`deepseek-ai/DeepGEMM` & `TensorRT-LLM`** | NVIDIA `SM90`/`SM100` only | CUDA / PTX (TMA) | CUDA-only | Blackwell-only | Partial | CUDA-only | **Does not run on AMD** |
 | **`rdna4-wmma-guide`** | `gfx1201` (64 CU) | HIP | No | `40.8T` / 64 CU (`0.64 T/CU`) | No | No | Reference micro-kernels only |
-| **`rdna4_kernels` (`v0.1.0`)** | **Native `gfx1200` & `gfx1201`** | **100% Pure HIP C++ (0 Triton, 0 spills)** | **`95 TFLOPS`** | **`71 TFLOPS`** (`2.22 T/CU` — **`3.5×` denser!**) | **Full block, 0 PyTorch compute ops** (`L13→L12→MLP→L16b`) | **Native `L17/L17b`** (`102–209 tok/s` Cold-L3!) | **`1.98×`** vs AOTriton / **`11.1×`** vs BF16+FP32 (`8.58s`, `0.9634 SSIM`) |
+| **CrimsonRT (`v0.1.0`)** | **Native `gfx1200` & `gfx1201`** | **100% Pure HIP C++ (0 Triton)** | **`95 TFLOPS`** | **`71 TFLOPS`** (`2.22 T/CU` — **`3.5×` denser!**) | **Full block, 0 PyTorch compute ops** (`L13→L12→MLP→L16b`) | **Native `L17/L17b`** (`102–209 tok/s` Cold-L3!) | **`1.98×`** vs AOTriton / **`11.1×`** vs BF16+FP32 (`8.58s`, `0.9634 SSIM`) |
 
 ---
 
@@ -42,10 +42,10 @@ Every kernel in this library maps directly to real production layers in six mode
 ## Repository Layout (1 Dedicated Header per Fusion, Ordered Easy → Hard)
 
 ```text
-rdna4_kernels/
+CrimsonRT/
 ├── include/rdna4/
 │   ├── common.hpp                            # WMMA types, XOR swizzles, DPP FP8 repack, 14-op NVFP4 unpack, Wave32 FWHT
-│   ├── gemm_base.hpp                         # Base zero-spill GEMMs: BF16, OCP FP8, DeepGEMM (1x128), NVFP4 (1x16)
+│   ├── gemm_base.hpp                         # Base GEMMs: BF16, OCP FP8, Tilewise DeepGEMM (1x128), Per-Token NVFP4 (1x16)
 │   ├── 01_gemm_bias_act.hpp                  # [L01] GEMM + Bias + SiLU / GELU / ReLU² (BF16 / FP8 / NVFP4)
 │   ├── 02_gemm_adaln_residual.hpp            # [L02] GEMM + Bias + AdaLN-Zero Gate (Unit/PerCh/PerTok) + Residual
 │   ├── 03_gemm_swiglu.hpp                    # [L03] Fused Dual-GEMM SwiGLU / GEGLU (shared X in LDS, no weight repack)
