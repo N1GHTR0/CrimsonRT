@@ -31,8 +31,8 @@ def main():
     ap.add_argument("--local-only", action="store_true", help="Load from local HuggingFace cache only")
     args = ap.parse_args()
 
-    # 1. Encode prompt on CPU, then free the ~17.5 GB text encoder before using the 16 GB GPU.
-    t_enc0 = time.perf_counter()
+    # 1. Load ~17.5 GB text_encoder on CPU, time load and encode_prompt separately, then free it.
+    t_te0 = time.perf_counter()
     pipe_te = QwenImage21Pipeline.from_pretrained(
         args.repo,
         transformer=None,
@@ -40,6 +40,9 @@ def main():
         dtype=torch.bfloat16,
         local_files_only=args.local_only,
     )
+    t_te_load = time.perf_counter() - t_te0
+
+    t_enc0 = time.perf_counter()
     with torch.no_grad():
         prompt_embeds, prompt_embeds_mask, _ = pipe_te.encode_prompt(
             prompt=args.prompt,
@@ -97,7 +100,8 @@ def main():
     image.save(args.out)
     print(
         f"Saved {args.out} (mode={args.mode}) | "
-        f"CPU prompt encode={t_encode:.2f}s | "
+        f"CPU text_encoder load={t_te_load:.2f}s | "
+        f"CPU encode_prompt={t_encode:.2f}s | "
         f"GPU DiT+VAE={t_gen:.2f}s | "
         f"Resident VRAM={model_vram_gb:.2f} GB | Peak VRAM={peak_vram_gb:.2f} GB"
     )

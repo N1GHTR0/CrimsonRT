@@ -902,14 +902,14 @@ def optimize_qwen_image_21_pipeline(
     mode: str = "deepgemm_fp8",
     use_sage_attn: bool = True,
     had_size: int = 128,
-    vae_dtype: torch.dtype = torch.float16,
+    vae_dtype: torch.dtype = torch.bfloat16,
     adaln_cache_thresh: float = 0.0,
     total_steps: int = 8,
 ) -> dict:
     """One-line optimizer for QwenImage21Pipeline (both 40-step base & 8-step Turbo!):
        - Default DiT: DeepGEMM 1x128x128x128 Block-Scaled FP8 GEMMs + INT8-QK/FP8-V Turbo SageAttention-2++
-       - Default VAE: FP16 + 62x L16b Fused Spatial RMSNorm+SiLU
-       - Optional:    RDNA4AdaLNCache (set adaln_cache_thresh=0.08 for 40-step base; 0.0 for exact 8-step Turbo!)
+       - Default VAE: BF16 + 62x L16b Fused Spatial RMSNorm+SiLU (avoids FP16 >65504 overflow on high-contrast prompts)
+       - Optional:    RDNA4AdaLNCache (set adaln_cache_thresh=0.12..0.30 to skip steps with PSNR/SSIM tradeoff)
     """
     t_stats = optimize_qwen_image_21_transformer(
         pipe.transformer, mode=mode, fuse_swiglu=True, use_sage_attn=use_sage_attn, had_size=had_size
