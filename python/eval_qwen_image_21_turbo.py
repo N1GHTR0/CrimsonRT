@@ -95,7 +95,7 @@ def main():
     ap.add_argument("--height", type=int, default=1024)
     ap.add_argument("--steps", type=int, default=8)
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--out-dir", default="/home/ahmet/.gemini/antigravity-cli/brain/038da3e2-f00f-458f-b1cb-796ae9ae0fe5/scratch/turbo_eval")
+    ap.add_argument("--out-dir", default="./turbo_eval_out")
     ap.add_argument("--skip-nvfp4", action="store_true")
     ap.add_argument("--local-only", action="store_true", help="Load from local HF cache without network")
     ap.add_argument("--synthetic-embeds", type=int, default=0, help="If >0, use synthetic prompt_embeds of this token length (skips 17.5GB text_encoder)")

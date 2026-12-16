@@ -191,16 +191,15 @@ class RDNA4Inkling2MXFP8MoE(nn.Module):
 
 class _CPUEmbeddingWrapper(nn.Module):
     """Keeps [201024, 2304] BF16 embedding table (926 MB) in CPU RAM to save ~1 GB VRAM on 16 GB GPUs!
-    A 1-token lookup transfers only 4.6 KB over PCIe (< 0.02 ms).
+    Stored outside nn.Module._modules so model.device cleanly reports cuda:0 for HF generate().
     """
     def __init__(self, orig_embed: nn.Module):
         super().__init__()
-        self.embed = orig_embed.to("cpu")
+        self.__dict__["_cpu_embed"] = orig_embed.to("cpu")
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        dev = input_ids.device
-        out = self.embed(input_ids.to("cpu"))
-        return out.to(device=dev, non_blocking=True)
+        out = self.__dict__["_cpu_embed"](input_ids.to("cpu"))
+        return out.to(device="cuda", non_blocking=True)
 
 
 def inkling2_logical_layer_schedule() -> list:
@@ -248,7 +247,7 @@ def load_inkling2_rdna4(
       - mxfp8_tail_layers=4 (20 NVFP4 + 4 MXFP8, for 24-32 GB GPUs like RX 9070 / AI Pro R9700): ~16.6 GB VRAM!
     """
     from transformers import AutoConfig, Inkling2LoopForCausalLM
-    from transformers import core_model_loading
+    from transformers import core_model_loading, modeling_utils
 
     t0 = time.perf_counter()
     full_cfg = AutoConfig.from_pretrained(repo_or_path, local_files_only=local_files_only)
@@ -259,10 +258,12 @@ def load_inkling2_rdna4(
     up_cap   = float(getattr(text_cfg, "mlp_up_softcap", 25.0))
 
     if verbose:
-        print(f"[RDNA4-Inkling2] Streaming {repo_or_path} -> GPU (NVFP4 layers 0..{mxfp8_start-1}, "
-              f"MXFP8 layers {mxfp8_start}..{n_layers-1}, gate_cap={gate_cap}, up_cap={up_cap})")
+        mx_msg = f", MXFP8 layers {mxfp8_start}..{n_layers-1}" if mxfp8_start < n_layers else ""
+        print(f"[RDNA4-Inkling2] Streaming {repo_or_path} -> GPU (NVFP4 layers 0..{mxfp8_start-1}{mx_msg}, "
+              f"gate_cap={gate_cap}, up_cap={up_cap})")
 
     orig_set_param = core_model_loading.set_param_for_module
+    orig_safe_open = modeling_utils.safe_open
     quantized_experts = {}
     quantized_linears = []
     expert_pat = re.compile(r"model\.layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)$")
@@ -298,11 +299,11 @@ def load_inkling2_rdna4(
             del param_value
             return
 
-        # 2. Intercept large linear weights (lm_head + attention QKVO) -> DeepGEMM FP8 on GPU!
+        # 2. Intercept large linear weights (lm_head + attention QKVO + o_proj.gate_proj) -> DeepGEMM FP8 on GPU!
         is_lm_head = (target_name == "lm_head.weight") and fp8_lm_head
         is_attn_lin = (
             fp8_attn
-            and target_name.endswith(".linear.weight")
+            and (target_name.endswith(".linear.weight") or target_name.endswith(".gate_proj.weight"))
             and ".self_attn." in target_name
             and param_value.dim() == 2
             and param_value.size(1) % 128 == 0
@@ -329,7 +330,13 @@ def load_inkling2_rdna4(
         dtype = torch.float32 if param_value.dtype == torch.float32 else torch.bfloat16
         orig_set_param(model, target_name, param_value.to(device="cuda", dtype=dtype), loading_info, hf_quantizer)
 
+    prev_async_env = os.environ.get("HF_DEACTIVATE_ASYNC_LOAD")
+    os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = "1"
     core_model_loading.set_param_for_module = _streaming_set_param
+    # Use pread instead of mmap so 53 GB single-shard BF16 checkpoints stream cleanly on 30 GB RAM machines!
+    modeling_utils.safe_open = lambda f, framework="pt", device="cpu", backend="pread", **kw: orig_safe_open(
+        f, framework=framework, device=device, backend="pread", **kw
+    )
     try:
         model = Inkling2LoopForCausalLM.from_pretrained(
             repo_or_path,
@@ -340,6 +347,11 @@ def load_inkling2_rdna4(
         )
     finally:
         core_model_loading.set_param_for_module = orig_set_param
+        modeling_utils.safe_open = orig_safe_open
+        if prev_async_env is None:
+            os.environ.pop("HF_DEACTIVATE_ASYNC_LOAD", None)
+        else:
+            os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = prev_async_env
 
     # Attach quantized MoE experts & DeepGEMM FP8 linears onto the model tree
     for idx, qmod in quantized_experts.items():
@@ -350,6 +362,14 @@ def load_inkling2_rdna4(
         setattr(parent, child_name, qlin)
     if cpu_embeddings:
         model.model.embed_tokens = _CPUEmbeddingWrapper(model.model.embed_tokens)
+
+    # Ensure every remaining small parameter & buffer (norms, routers, biases, convs) is on CUDA!
+    for _, p in model.named_parameters():
+        if p.device.type != "cuda":
+            p.data = p.data.to("cuda")
+    for _, b in model.named_buffers():
+        if b.device.type != "cuda":
+            b.data = b.data.to("cuda")
 
     model.eval()
     gc.collect()
