@@ -21,6 +21,11 @@ from .qwen_image_21 import (
     enable_adaln_cache,
     reset_adaln_cache,
     disable_adaln_cache,
+    save_quantized_qwen_image_21_transformer,
+    load_quantized_qwen_image_21_transformer,
+    optimize_qwen_image_21_text_encoder,
+    save_quantized_qwen_image_21_text_encoder,
+    load_quantized_qwen_image_21_text_encoder,
 )
 from .inkling2 import (
     RDNA4Inkling2NVFP4MoE,
@@ -102,6 +107,11 @@ __all__ = [
     "enable_adaln_cache",
     "reset_adaln_cache",
     "disable_adaln_cache",
+    "save_quantized_qwen_image_21_transformer",
+    "load_quantized_qwen_image_21_transformer",
+    "optimize_qwen_image_21_text_encoder",
+    "save_quantized_qwen_image_21_text_encoder",
+    "load_quantized_qwen_image_21_text_encoder",
     "RDNA4Inkling2NVFP4MoE",
     "RDNA4Inkling2MXFP8MoE",
     "inkling2_logical_layer_schedule",

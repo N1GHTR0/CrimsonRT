@@ -101,8 +101,12 @@ def quantize_model_deepgemm_fp8(
     had_size: int = 0,
     min_dim: int = 256,
     skip_modules: Iterable[str] = ("proj_out", "img_in", "txt_in", "time_text_embed", "norm_out", "lm_head"),
+    materialize: bool = True,
 ) -> int:
-    """In-place replace eligible nn.Linear layers with RDNA4DeepGEMMLinear (returns count replaced)."""
+    """In-place replace eligible nn.Linear layers with RDNA4DeepGEMMLinear (returns count replaced).
+    When materialize=False, creates empty skeleton modules on child.weight.device (e.g. 'meta') for
+    direct loading from a pre-quantized safetensors checkpoint.
+    """
     replaced = 0
     for name, module in list(model.named_modules()):
         for child_name, child in list(module.named_children()):
@@ -111,10 +115,19 @@ def quantize_model_deepgemm_fp8(
                 if _should_skip(full_name, skip_modules):
                     continue
                 if (child.in_features % 128 == 0) and (child.out_features >= min_dim) and (child.in_features >= min_dim):
-                    q_layer = RDNA4DeepGEMMLinear.from_linear(child, had_size=had_size)
+                    if materialize:
+                        q_layer = RDNA4DeepGEMMLinear.from_linear(child, had_size=had_size)
+                    else:
+                        dev = child.weight.device
+                        with torch.device(dev):
+                            q_layer = RDNA4DeepGEMMLinear(
+                                child.in_features, child.out_features,
+                                has_bias=(child.bias is not None), had_size=had_size,
+                            )
                     setattr(module, child_name, q_layer)
                     replaced += 1
-    torch.cuda.empty_cache()
+    if materialize:
+        torch.cuda.empty_cache()
     return replaced
 
 
@@ -124,8 +137,12 @@ def quantize_model_nvfp4(
     had_size: int = 128,
     min_dim: int = 512,
     skip_modules: Iterable[str] = ("proj_out", "img_in", "txt_in", "time_text_embed", "norm_out", "lm_head"),
+    materialize: bool = True,
 ) -> int:
-    """In-place replace eligible nn.Linear layers with RDNA4NVFP4Linear (returns count replaced)."""
+    """In-place replace eligible nn.Linear layers with RDNA4NVFP4Linear (returns count replaced).
+    When materialize=False, creates empty skeleton modules on child.weight.device (e.g. 'meta') for
+    direct loading from a pre-quantized safetensors checkpoint.
+    """
     replaced = 0
     for name, module in list(model.named_modules()):
         for child_name, child in list(module.named_children()):
@@ -134,8 +151,17 @@ def quantize_model_nvfp4(
                 if _should_skip(full_name, skip_modules):
                     continue
                 if (child.in_features % 128 == 0) and (child.out_features >= min_dim) and (child.in_features >= min_dim):
-                    q_layer = RDNA4NVFP4Linear.from_linear(child, had_size=had_size)
+                    if materialize:
+                        q_layer = RDNA4NVFP4Linear.from_linear(child, had_size=had_size)
+                    else:
+                        dev = child.weight.device
+                        with torch.device(dev):
+                            q_layer = RDNA4NVFP4Linear(
+                                child.in_features, child.out_features,
+                                has_bias=(child.bias is not None), had_size=had_size,
+                            )
                     setattr(module, child_name, q_layer)
                     replaced += 1
-    torch.cuda.empty_cache()
+    if materialize:
+        torch.cuda.empty_cache()
     return replaced

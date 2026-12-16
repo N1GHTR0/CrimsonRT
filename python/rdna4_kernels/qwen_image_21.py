@@ -7,11 +7,18 @@ Fuses QwenImage21Transformer2DModel & AutoencoderKLQwenImage21 with our zero-spi
   3. Turbo L12 SageAttention-2++ (INT8 QK + K-Smooth + H128 + Direct-WMMA FP8 V) inside QwenImage21AttnProcessor!
   4. FP16 VAE with L16b Fused Spatial RMSNorm + SiLU (eliminates 6 FP32/FP16 passes per block!).
 """
+import json
+import os
 import types
 import torch
 import torch.nn as nn
 from . import _rdna4_ops as _ops
-from .linear import quantize_model_deepgemm_fp8, quantize_model_nvfp4
+from .linear import (
+    RDNA4DeepGEMMLinear,
+    RDNA4NVFP4Linear,
+    quantize_model_deepgemm_fp8,
+    quantize_model_nvfp4,
+)
 from .vae import patch_vae_fp16_rdna4
 from .attention import SageAttentionSDPAContext
 
@@ -471,8 +478,12 @@ def optimize_qwen_image_21_transformer(
     fuse_swiglu: bool = True,
     use_sage_attn: bool = True,
     had_size: int = 128,
+    materialize: bool = True,
 ) -> dict:
-    """In-place optimize QwenImage21Transformer2DModel for RX 9060 XT (gfx1200)."""
+    """In-place optimize QwenImage21Transformer2DModel for RX 9060 XT (gfx1200).
+    When materialize=False, builds the exact quantized module topology on meta/empty tensors
+    for zero-overhead direct loading from a pre-quantized safetensors file.
+    """
     stats = {"fused_swiglu": 0, "quantized_linear": 0, "sage_attn": 0}
     if use_sage_attn:
         stats["sage_attn"] = set_qwen_image_21_sage_attention(transformer, use_sage=True)
@@ -482,15 +493,35 @@ def optimize_qwen_image_21_transformer(
                 if type(mod).__name__ == "QwenImage21TransformerBlock":
                     # Fuse QKV into 1x DeepGEMM [M, 12288, 4096] + cache BF16 QK-RMSNorm weights for L13 7-in-1!
                     if hasattr(mod.attn, "to_q") and isinstance(mod.attn.to_q, nn.Linear):
-                        mod.attn.rdna4_qkv = RDNA4FusedQKVLinear.from_qkv(mod.attn.to_q, mod.attn.to_k, mod.attn.to_v)
-                        if hasattr(mod.attn, "norm_q") and getattr(mod.attn.norm_q, "weight", None) is not None:
-                            mod.attn.register_buffer("rdna4_q_norm_w", mod.attn.norm_q.weight.data.to(device="cuda", dtype=torch.bfloat16).contiguous())
-                        if hasattr(mod.attn, "norm_k") and getattr(mod.attn.norm_k, "weight", None) is not None:
-                            mod.attn.register_buffer("rdna4_k_norm_w", mod.attn.norm_k.weight.data.to(device="cuda", dtype=torch.bfloat16).contiguous())
+                        if materialize:
+                            mod.attn.rdna4_qkv = RDNA4FusedQKVLinear.from_qkv(mod.attn.to_q, mod.attn.to_k, mod.attn.to_v)
+                            if hasattr(mod.attn, "norm_q") and getattr(mod.attn.norm_q, "weight", None) is not None:
+                                mod.attn.register_buffer("rdna4_q_norm_w", mod.attn.norm_q.weight.data.to(device="cuda", dtype=torch.bfloat16).contiguous())
+                            if hasattr(mod.attn, "norm_k") and getattr(mod.attn.norm_k, "weight", None) is not None:
+                                mod.attn.register_buffer("rdna4_k_norm_w", mod.attn.norm_k.weight.data.to(device="cuda", dtype=torch.bfloat16).contiguous())
+                        else:
+                            dev = mod.attn.to_q.weight.device
+                            with torch.device(dev):
+                                mod.attn.rdna4_qkv = RDNA4FusedQKVLinear(
+                                    mod.attn.to_q.in_features,
+                                    mod.attn.to_q.out_features,
+                                    mod.attn.to_k.out_features,
+                                    mod.attn.to_v.out_features,
+                                )
+                            if hasattr(mod.attn, "norm_q") and getattr(mod.attn.norm_q, "weight", None) is not None:
+                                mod.attn.register_buffer("rdna4_q_norm_w", torch.empty(mod.attn.norm_q.weight.shape, dtype=torch.bfloat16, device=dev))
+                            if hasattr(mod.attn, "norm_k") and getattr(mod.attn.norm_k, "weight", None) is not None:
+                                mod.attn.register_buffer("rdna4_k_norm_w", torch.empty(mod.attn.norm_k.weight.shape, dtype=torch.bfloat16, device=dev))
                         del mod.attn.to_q, mod.attn.to_k, mod.attn.to_v
                     # Fuse MLP SwiGLU + H128 + L02 AdaLN-Zero Gate Residual!
                     if type(mod.img_mlp).__name__ == "QwenImage21SwiGLUFeedForward":
-                        mod.img_mlp = RDNA4DeepGEMMSwiGLU.from_qwen_mlp(mod.img_mlp, had_size=had_size)
+                        if materialize:
+                            mod.img_mlp = RDNA4DeepGEMMSwiGLU.from_qwen_mlp(mod.img_mlp, had_size=had_size)
+                        else:
+                            dev = mod.img_mlp.gate_layer.weight.device
+                            mlp_h, hid = mod.img_mlp.gate_layer.weight.shape
+                            with torch.device(dev):
+                                mod.img_mlp = RDNA4DeepGEMMSwiGLU(hid, mlp_h, had_size=had_size)
                         stats["fused_swiglu"] += 1
                         # Patch block forward via MethodType (no reference cycle!):
                         # 100% pure HIP C++ fast-path (AdaLN+Quant -> L13 -> L12 BSHD-FP8 -> to_out -> Res+AdaLN+Quant -> 95T MLP -> GatedRes!)
@@ -610,18 +641,36 @@ def optimize_qwen_image_21_transformer(
         stats["quantized_linear"] = quantize_model_deepgemm_fp8(
             transformer, had_size=0, min_dim=256,
             skip_modules=("proj_out", "img_in", "time_text_embed", "norm_out", "timestep_embedder"),
+            materialize=materialize,
         )
     elif mode == "nvfp4":
         if fuse_swiglu:
             for name, mod in list(transformer.named_modules()):
                 if type(mod).__name__ == "QwenImage21TransformerBlock":
                     if hasattr(mod.attn, "to_q") and isinstance(mod.attn.to_q, nn.Linear):
-                        mod.attn.rdna4_qkv_nvfp4 = RDNA4FusedQKVNVFP4.from_qkv(
-                            mod.attn.to_q, mod.attn.to_k, mod.attn.to_v, had_size=had_size
-                        )
+                        if materialize:
+                            mod.attn.rdna4_qkv_nvfp4 = RDNA4FusedQKVNVFP4.from_qkv(
+                                mod.attn.to_q, mod.attn.to_k, mod.attn.to_v, had_size=had_size
+                            )
+                        else:
+                            dev = mod.attn.to_q.weight.device
+                            with torch.device(dev):
+                                mod.attn.rdna4_qkv_nvfp4 = RDNA4FusedQKVNVFP4(
+                                    mod.attn.to_q.in_features,
+                                    mod.attn.to_q.out_features,
+                                    mod.attn.to_k.out_features,
+                                    mod.attn.to_v.out_features,
+                                    had_size=had_size,
+                                )
                         del mod.attn.to_q, mod.attn.to_k, mod.attn.to_v
                     if type(mod.img_mlp).__name__ == "QwenImage21SwiGLUFeedForward":
-                        mod.img_mlp = RDNA4NVFP4SwiGLU.from_qwen_mlp(mod.img_mlp, had_size=had_size)
+                        if materialize:
+                            mod.img_mlp = RDNA4NVFP4SwiGLU.from_qwen_mlp(mod.img_mlp, had_size=had_size)
+                        else:
+                            dev = mod.img_mlp.gate_layer.weight.device
+                            mlp_h, hid = mod.img_mlp.gate_layer.weight.shape
+                            with torch.device(dev):
+                                mod.img_mlp = RDNA4NVFP4SwiGLU(hid, mlp_h, had_size=had_size)
                         stats["fused_swiglu"] += 1
 
                         def _block_fwd_nvfp4(blk, hidden_states, modulation, rotary_emb=None, attention_mask=None,
@@ -693,8 +742,10 @@ def optimize_qwen_image_21_transformer(
         stats["quantized_linear"] = quantize_model_nvfp4(
             transformer, had_size=had_size, min_dim=512,
             skip_modules=("proj_out", "img_in", "time_text_embed", "norm_out", "timestep_embedder"),
+            materialize=materialize,
         )
-    torch.cuda.empty_cache()
+    if materialize:
+        torch.cuda.empty_cache()
 
     # Install lossless cached-step fast-path + optional RDNA4AdaLNCache hook on QwenImage21Transformer2DModel!
     if type(transformer).__name__ == "QwenImage21Transformer2DModel" and not hasattr(transformer, "_rdna4_orig_forward"):
@@ -918,3 +969,219 @@ def optimize_qwen_image_21_pipeline(
     if adaln_cache_thresh > 0.0:
         enable_adaln_cache(pipe.transformer, rel_l1_thresh=adaln_cache_thresh, total_steps=total_steps)
     return {"transformer": t_stats, "vae_fused_norms": v_norms}
+
+
+_NP_BUF_PREFIX = "__rdna4_non_persistent__."
+
+
+def _collect_state_dict_with_non_persistent(model: nn.Module) -> dict:
+    """Collect state_dict + non-persistent buffers into a safetensors-safe CPU tensor dict."""
+    sd = {}
+    seen_ptrs = set()
+    for k, v in model.state_dict().items():
+        t = v.detach().cpu().contiguous()
+        # Avoid safetensors shared-storage error if any weights were tied
+        ptr = t.data_ptr()
+        if ptr in seen_ptrs:
+            t = t.clone()
+        seen_ptrs.add(t.data_ptr())
+        sd[k] = t
+    for k, v in model.named_buffers():
+        if k not in sd and v is not None:
+            t = v.detach().cpu().contiguous()
+            if t.data_ptr() in seen_ptrs:
+                t = t.clone()
+            seen_ptrs.add(t.data_ptr())
+            sd[_NP_BUF_PREFIX + k] = t
+    return sd
+
+
+def _load_state_dict_with_non_persistent(model: nn.Module, raw_sd: dict) -> None:
+    """Load state_dict (assign=True) + restore non-persistent buffers onto target device."""
+    sd = {}
+    np_bufs = {}
+    for k, v in raw_sd.items():
+        if k.startswith(_NP_BUF_PREFIX):
+            np_bufs[k[len(_NP_BUF_PREFIX):]] = v
+        else:
+            sd[k] = v
+    model.load_state_dict(sd, strict=True, assign=True)
+    for full_key, tensor in np_bufs.items():
+        parts = full_key.split(".")
+        parent = model
+        for p in parts[:-1]:
+            parent = getattr(parent, p)
+        parent.register_buffer(parts[-1], tensor, persistent=False)
+
+
+def _collect_nvfp4_gscales(model: nn.Module) -> dict:
+    gscales = {}
+    for name, mod in model.named_modules():
+        if isinstance(mod, (RDNA4NVFP4Linear, RDNA4FusedQKVNVFP4)):
+            gscales[name] = {"w_gscale": float(mod.w_gscale)}
+        elif isinstance(mod, RDNA4NVFP4SwiGLU):
+            gscales[name] = {"wgu_gscale": float(mod.wgu_gscale), "wo_gscale": float(mod.wo_gscale)}
+    return gscales
+
+
+def _restore_nvfp4_gscales(model: nn.Module, gscales: dict) -> None:
+    if not gscales:
+        return
+    mods = dict(model.named_modules())
+    for name, vals in gscales.items():
+        mod = mods[name]
+        for attr, val in vals.items():
+            setattr(mod, attr, float(val))
+
+
+@torch.no_grad()
+def save_quantized_qwen_image_21_transformer(
+    transformer: nn.Module,
+    path: str,
+    *,
+    mode: str = "deepgemm_fp8",
+    had_size: int = 128,
+    fuse_swiglu: bool = True,
+    use_sage_attn: bool = True,
+) -> str:
+    """Save an already-optimized QwenImage21Transformer2DModel directly to a single safetensors file."""
+    from safetensors.torch import save_file
+
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    sd = _collect_state_dict_with_non_persistent(transformer)
+    meta = {
+        "crimsonrt_format": "qwen_image_21_transformer_v1",
+        "mode": str(mode),
+        "had_size": str(int(had_size)),
+        "fuse_swiglu": "1" if fuse_swiglu else "0",
+        "use_sage_attn": "1" if use_sage_attn else "0",
+        "nvfp4_gscales": json.dumps(_collect_nvfp4_gscales(transformer)),
+    }
+    save_file(sd, path, metadata=meta)
+    return path
+
+
+@torch.no_grad()
+def load_quantized_qwen_image_21_transformer(
+    repo_id: str,
+    quantized_path: str,
+    *,
+    device: str = "cuda",
+    local_files_only: bool = False,
+) -> nn.Module:
+    """Instantiate QwenImage21Transformer2DModel on meta device and load pre-quantized safetensors directly."""
+    from diffusers import QwenImage21Transformer2DModel
+    from safetensors import safe_open
+    from safetensors.torch import load_file
+
+    with safe_open(quantized_path, framework="pt", device="cpu") as f:
+        meta = f.metadata() or {}
+    mode = meta.get("mode", "deepgemm_fp8")
+    had_size = int(meta.get("had_size", "128"))
+    fuse_swiglu = meta.get("fuse_swiglu", "1") == "1"
+    use_sage_attn = meta.get("use_sage_attn", "1") == "1"
+    nvfp4_gscales = json.loads(meta.get("nvfp4_gscales", "{}"))
+
+    cfg = QwenImage21Transformer2DModel.load_config(
+        repo_id, subfolder="transformer", local_files_only=local_files_only
+    )
+    with torch.device("meta"):
+        transformer = QwenImage21Transformer2DModel.from_config(cfg)
+    # Re-instantiate pos_embed on CPU so plain-list `pos_embed.freqs` tensors are not left on meta device
+    from diffusers.models.transformers.transformer_qwenimage21 import QwenImage21Rope
+    transformer.pos_embed = QwenImage21Rope(theta=10000, axes_dim=list(cfg.get("axes_dims_rope", (16, 56, 56))))
+    optimize_qwen_image_21_transformer(
+        transformer,
+        mode=mode,
+        fuse_swiglu=fuse_swiglu,
+        use_sage_attn=use_sage_attn,
+        had_size=had_size,
+        materialize=False,
+    )
+    _restore_nvfp4_gscales(transformer, nvfp4_gscales)
+    raw_sd = load_file(quantized_path, device=str(device))
+    _load_state_dict_with_non_persistent(transformer, raw_sd)
+    transformer.eval()
+    return transformer
+
+
+@torch.no_grad()
+def optimize_qwen_image_21_text_encoder(
+    text_encoder: nn.Module,
+    *,
+    had_size: int = 0,
+    quantize_lm_head: bool = True,
+    device: str = "cuda",
+    materialize: bool = True,
+) -> int:
+    """Quantize Qwen3VL text_encoder linear layers in-place to DeepGEMM 1x128 FP8 (~9.6 GB VRAM on GPU)."""
+    skip = () if quantize_lm_head else ("lm_head",)
+    n_rep = quantize_model_deepgemm_fp8(
+        text_encoder,
+        had_size=had_size,
+        min_dim=256,
+        skip_modules=skip,
+        materialize=materialize,
+    )
+    if materialize and device is not None:
+        text_encoder.to(device)
+        torch.cuda.empty_cache()
+    return n_rep
+
+
+@torch.no_grad()
+def save_quantized_qwen_image_21_text_encoder(
+    text_encoder: nn.Module,
+    path: str,
+    *,
+    had_size: int = 0,
+    quantize_lm_head: bool = True,
+) -> str:
+    """Save a DeepGEMM FP8-quantized Qwen3VL text_encoder to a single safetensors file."""
+    from safetensors.torch import save_file
+
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    sd = _collect_state_dict_with_non_persistent(text_encoder)
+    meta = {
+        "crimsonrt_format": "qwen_image_21_text_encoder_fp8_v1",
+        "had_size": str(int(had_size)),
+        "quantize_lm_head": "1" if quantize_lm_head else "0",
+    }
+    save_file(sd, path, metadata=meta)
+    return path
+
+
+@torch.no_grad()
+def load_quantized_qwen_image_21_text_encoder(
+    repo_id: str,
+    quantized_path: str,
+    *,
+    device: str = "cuda",
+    local_files_only: bool = False,
+) -> nn.Module:
+    """Load a pre-quantized DeepGEMM FP8 Qwen3VL text_encoder directly onto GPU from safetensors."""
+    from transformers import AutoConfig, Qwen3VLForConditionalGeneration
+    from safetensors import safe_open
+    from safetensors.torch import load_file
+
+    with safe_open(quantized_path, framework="pt", device="cpu") as f:
+        meta = f.metadata() or {}
+    had_size = int(meta.get("had_size", "0"))
+    quantize_lm_head = meta.get("quantize_lm_head", "1") == "1"
+
+    cfg = AutoConfig.from_pretrained(
+        repo_id, subfolder="text_encoder", local_files_only=local_files_only
+    )
+    with torch.device("meta"):
+        text_encoder = Qwen3VLForConditionalGeneration(cfg)
+    optimize_qwen_image_21_text_encoder(
+        text_encoder,
+        had_size=had_size,
+        quantize_lm_head=quantize_lm_head,
+        device=None,
+        materialize=False,
+    )
+    raw_sd = load_file(quantized_path, device=str(device))
+    _load_state_dict_with_non_persistent(text_encoder, raw_sd)
+    text_encoder.eval()
+    return text_encoder

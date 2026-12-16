@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # Reproducible Qwen/Qwen-Image-2.1-Turbo (1024x1024, 8-step) End-to-End silicon log collector.
-# Runs clean separate Python processes for deepgemm_fp8, nvfp4, and RDNA4AdaLNCache PSNR/SSIM.
+# Covers:
+#   [1/7] AOTriton BF16 baseline vs CrimsonRT (bench_qwen_image_21.py --layers 8)
+#   [2/7] BEFORE: CPU BF16 text_encoder + online BF16->FP8 DiT + tiled BF16/L16b VAE
+#   [3/7] AFTER Step 1: CPU BF16 text_encoder + pre-quantized DeepGEMM FP8 DiT safetensors
+#   [4/7] AFTER Step 2: Pre-quantized FP8 GPU text_encoder + pre-quantized DeepGEMM FP8 DiT safetensors
+#   [5/7] Low-VRAM NVFP4 (Per-Token 4/6 + H128 + tiled BF16/L16b VAE)
+#   [6/7] 5-Prompt CPU cold vs RAM-hot + FP8 GPU text_encoder embedding & image PSNR/SSIM
+#   [7/7] RDNA4AdaLNCache vs uncached PSNR/SSIM (8-step Turbo, warm tiled BF16/L16b VAE)
 # Usage: ./scripts/run_qwen_e2e_bench.sh [output_log_path]
 set -euo pipefail
 
@@ -12,7 +19,10 @@ GPU_ARCH="${RDNA4_GPU_TARGET:-$($PYTHON_BIN -c "import torch; print(torch.cuda.g
 GPU_NAME="$($PYTHON_BIN -c "import torch; print(torch.cuda.get_device_name(0))" 2>/dev/null || echo unknown_gpu)"
 SLUG="$(echo "${GPU_NAME}_${GPU_ARCH}" | tr '[:upper:] /' '[:lower:]__' | tr -cd 'a-z0-9_')"
 OUT_LOG="${1:-benchmarks/results/${SLUG}_qwen21_e2e.txt}"
-mkdir -p "$(dirname "$OUT_LOG")"
+CACHE_DIR="${CRIMSONRT_CACHE_DIR:-$HOME/.cache/crimsonrt}"
+DIT_FP8="${CACHE_DIR}/qwen_image_21_turbo_dit_deepgemm_fp8.safetensors"
+TE_FP8="${CACHE_DIR}/qwen_image_21_turbo_te_deepgemm_fp8.safetensors"
+mkdir -p "$(dirname "$OUT_LOG")" "$CACHE_DIR"
 
 GIT_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 if git diff --quiet 2>/dev/null && git diff --cached --quiet 2>/dev/null; then
@@ -28,27 +38,60 @@ export TQDM_DISABLE=1
 {
     echo "===================================================================================================="
     echo "  CrimsonRT Reproducible Qwen-Image-2.1-Turbo E2E Log (1024x1024, 8-step, DiT+Tiled BF16/L16b VAE)"
-    echo "  Date:    $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-    echo "  GPU:     ${GPU_NAME} (${GPU_ARCH})"
-    echo "  Commit:  ${GIT_COMMIT} (${GIT_TREE})"
-    echo "  PyTorch: $($PYTHON_BIN -c 'import torch; print(torch.__version__, "HIP:", torch.version.hip)')"
+    echo "  Date:      $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+    echo "  GPU:       ${GPU_NAME} (${GPU_ARCH})"
+    echo "  Commit:    ${GIT_COMMIT} (${GIT_TREE})"
+    echo "  PyTorch:   $($PYTHON_BIN -c 'import torch; print(torch.__version__, "HIP:", torch.version.hip)')"
     echo "  Diffusers: $($PYTHON_BIN -c 'import diffusers; print(diffusers.__version__)')"
     echo "===================================================================================================="
     echo ""
 
-    echo ">>> [1/3] Clean process: python/run_qwen_image_21_turbo.py --mode deepgemm_fp8 --bench-warm --local-only"
-    "$PYTHON_BIN" -W ignore python/run_qwen_image_21_turbo.py \
-        --mode deepgemm_fp8 --bench-warm --local-only --out /tmp/crimsonrt_e2e_fp8.png
+    echo ">>> [1/7] AOTriton BF16 Baseline vs CrimsonRT (TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 python/bench_qwen_image_21.py --repo Qwen/Qwen-Image-2.1-Turbo --layers 8 --local-only)"
+    TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 "$PYTHON_BIN" -W ignore python/bench_qwen_image_21.py \
+        --repo Qwen/Qwen-Image-2.1-Turbo --layers 8 --local-only
     echo ""
 
-    echo ">>> [2/3] Clean process: python/run_qwen_image_21_turbo.py --mode nvfp4 --bench-warm --local-only"
+    echo ">>> [2/7] BEFORE (Clean process): CPU BF16 text_encoder + online BF16->FP8 DiT + tiled BF16/L16b VAE"
     "$PYTHON_BIN" -W ignore python/run_qwen_image_21_turbo.py \
-        --mode nvfp4 --bench-warm --local-only --out /tmp/crimsonrt_e2e_nvfp4.png
+        --mode deepgemm_fp8 --bench-warm --local-only \
+        --out /tmp/crimsonrt_e2e_before.png
     echo ""
 
-    echo ">>> [3/3] Clean process: RDNA4AdaLNCache vs Uncached PSNR/SSIM (8-step Turbo, warm tiled BF16+L16b VAE)"
+    echo ">>> [3/7] AFTER Step 1 (Clean process): CPU BF16 text_encoder + pre-quantized FP8 DiT safetensors"
+    "$PYTHON_BIN" -W ignore python/run_qwen_image_21_turbo.py \
+        --mode deepgemm_fp8 --bench-warm --local-only \
+        --quantized-dit "${DIT_FP8}" --save-quantized \
+        --out /tmp/crimsonrt_e2e_after_dit.png
     "$PYTHON_BIN" -W ignore -c '
-import gc, math, time, numpy as np, torch, torch.nn.functional as F
+import numpy as np
+from PIL import Image
+a = np.array(Image.open("/tmp/crimsonrt_e2e_before.png"))
+b = np.array(Image.open("/tmp/crimsonrt_e2e_after_dit.png"))
+diff = np.abs(a.astype(np.int32) - b.astype(np.int32))
+print(f"[VERIFY BEFORE vs AFTER-DiT IMAGE] exact_equal={bool(np.array_equal(a, b))} | max_pixel_diff={int(diff.max())} | mean_abs_diff={float(diff.mean()):.6f}")
+'
+    echo ""
+
+    echo ">>> [4/7] AFTER Step 2 (Clean process): Pre-quantized FP8 GPU text_encoder + pre-quantized FP8 DiT safetensors"
+    "$PYTHON_BIN" -W ignore python/run_qwen_image_21_turbo.py \
+        --mode deepgemm_fp8 --bench-warm --local-only \
+        --quantized-te "${TE_FP8}" --quantized-dit "${DIT_FP8}" --save-quantized \
+        --out /tmp/crimsonrt_e2e_after_both.png
+    echo ""
+
+    echo ">>> [5/7] Low-VRAM NVFP4 (Clean process): CPU BF16 text_encoder + online NVFP4 DiT + tiled BF16/L16b VAE"
+    "$PYTHON_BIN" -W ignore python/run_qwen_image_21_turbo.py \
+        --mode nvfp4 --bench-warm --local-only \
+        --out /tmp/crimsonrt_e2e_nvfp4.png
+    echo ""
+
+    echo ">>> [6/7] 5-Prompt CPU Cold vs RAM-Hot & FP8 GPU Text Encoder Embedding + 1024x1024 Image PSNR/SSIM"
+    "$PYTHON_BIN" -W ignore python/eval_fp8_text_encoder.py --local-only
+    echo ""
+
+    echo ">>> [7/7] RDNA4AdaLNCache vs Uncached PSNR/SSIM (8-step Turbo, warm tiled BF16+L16b VAE, pre-quantized DiT)"
+    "$PYTHON_BIN" -W ignore -c '
+import gc, math, os, time, numpy as np, torch, torch.nn.functional as F
 from diffusers import QwenImage21Pipeline
 import rdna4_kernels as r4
 
@@ -71,34 +114,33 @@ def compute_ssim(a, b):
 
 repo = "Qwen/Qwen-Image-2.1-Turbo"
 prompt = "A cinematic ultra-detailed photograph of a cyberpunk samurai standing in rain-soaked neon Tokyo streets at night, reflections on wet asphalt, 85mm lens, shallow depth of field"
-t0 = time.perf_counter()
+cache_dir = os.environ.get("CRIMSONRT_CACHE_DIR", os.path.expanduser("~/.cache/crimsonrt"))
+dit_fp8 = os.path.join(cache_dir, "qwen_image_21_turbo_dit_deepgemm_fp8.safetensors")
+
 pipe_te = QwenImage21Pipeline.from_pretrained(repo, transformer=None, vae=None, dtype=torch.bfloat16, local_files_only=True)
-t_te_load = time.perf_counter() - t0
-t1 = time.perf_counter()
 with torch.no_grad():
     pe, pm, _ = pipe_te.encode_prompt(prompt=prompt, device=torch.device("cpu"))
-t_enc = time.perf_counter() - t1
 del pipe_te; gc.collect()
-print(f"CPU text_encoder load={t_te_load:.2f}s | CPU encode_prompt={t_enc:.2f}s (tokens={pe.shape[1]})")
 
-pipe = QwenImage21Pipeline.from_pretrained(repo, text_encoder=None, dtype=torch.bfloat16, local_files_only=True)
-r4.optimize_qwen_image_21_pipeline(pipe, mode="deepgemm_fp8", use_sage_attn=True, had_size=128)
+tr = r4.load_quantized_qwen_image_21_transformer(repo, dit_fp8, device="cuda", local_files_only=True)
+pipe = QwenImage21Pipeline.from_pretrained(repo, text_encoder=None, transformer=tr, dtype=torch.bfloat16, local_files_only=True)
+r4.optimize_qwen_image_21_vae(pipe.vae, dtype=torch.bfloat16)
 pipe.vae.enable_tiling()
-pipe.to("cuda")
+pipe.vae.to("cuda")
 gc.collect(); torch.cuda.empty_cache()
 
 pe_gpu = pe.to("cuda", dtype=torch.bfloat16)
 pm_gpu = pm.to("cuda") if pm is not None else None
-init_lat = torch.randn((1, 4096, pipe.transformer.config.in_channels), generator=torch.Generator().manual_seed(42), dtype=torch.bfloat16)
+init_lat = torch.randn((1, 4096, tr.config.in_channels), generator=torch.Generator().manual_seed(42), dtype=torch.bfloat16)
 
 with torch.no_grad():
-    _ = pipe(prompt_embeds=pe_gpu, prompt_embeds_mask=pm_gpu, latents=init_lat.to("cuda"), width=1024, height=1024, num_inference_steps=8, use_kv_cache=True).images[0]
+    _ = pipe(prompt_embeds=pe_gpu, prompt_embeds_mask=pm_gpu, latents=init_lat.clone().to("cuda"), width=1024, height=1024, num_inference_steps=8, use_kv_cache=True).images[0]
 torch.cuda.synchronize()
 
 r4.disable_adaln_cache(pipe.transformer)
 torch.cuda.synchronize(); t0 = time.perf_counter()
 with torch.no_grad():
-    img_uncached = np.array(pipe(prompt_embeds=pe_gpu, prompt_embeds_mask=pm_gpu, latents=init_lat.to("cuda"), width=1024, height=1024, num_inference_steps=8, use_kv_cache=True).images[0])
+    img_uncached = np.array(pipe(prompt_embeds=pe_gpu, prompt_embeds_mask=pm_gpu, latents=init_lat.clone().to("cuda"), width=1024, height=1024, num_inference_steps=8, use_kv_cache=True).images[0])
 torch.cuda.synchronize(); t_uncached = time.perf_counter() - t0
 print(f"[Uncached 8-step Turbo]          DiT+VAE (warm) = {t_uncached:.2f}s (1.00x)")
 
@@ -107,7 +149,7 @@ for thresh in [0.12, 0.30]:
     cache.reset()
     torch.cuda.synchronize(); t0 = time.perf_counter()
     with torch.no_grad():
-        img_cached = np.array(pipe(prompt_embeds=pe_gpu, prompt_embeds_mask=pm_gpu, latents=init_lat.to("cuda"), width=1024, height=1024, num_inference_steps=8, use_kv_cache=True).images[0])
+        img_cached = np.array(pipe(prompt_embeds=pe_gpu, prompt_embeds_mask=pm_gpu, latents=init_lat.clone().to("cuda"), width=1024, height=1024, num_inference_steps=8, use_kv_cache=True).images[0])
     torch.cuda.synchronize(); t_cached = time.perf_counter() - t0
     psnr = compute_psnr(img_cached, img_uncached)
     ssim = compute_ssim(img_cached, img_uncached)

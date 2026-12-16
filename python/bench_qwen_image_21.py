@@ -40,13 +40,13 @@ def rel_l2(a, b):
     return float((a - b).norm() / (b.norm() + 1e-12))
 
 
-def bench_vae(repo_id: str, height: int, width: int):
+def bench_vae(repo_id: str, height: int, width: int, local_only: bool = False):
     from diffusers import AutoencoderKLQwenImage21
 
     print("\n" + "=" * 96)
     print(f"  1. QWEN-IMAGE 2.1 VAE DECODE ({height}x{width} image -> latent {height//16}x{width//16})")
     print("=" * 96)
-    cfg = AutoencoderKLQwenImage21.load_config(repo_id, subfolder="vae")
+    cfg = AutoencoderKLQwenImage21.load_config(repo_id, subfolder="vae", local_files_only=local_only)
     vae = AutoencoderKLQwenImage21.from_config(cfg).cuda().eval()
     z_dim = cfg.get("z_dim", 64)
     z32 = torch.randn(1, z_dim, 1, height // 16, width // 16, device="cuda", dtype=torch.float32) * 0.5
@@ -98,14 +98,14 @@ def bench_vae(repo_id: str, height: int, width: int):
     return t_fp32, t_r4
 
 
-def bench_dit(repo_id: str, height: int, width: int, num_layers: int):
+def bench_dit(repo_id: str, height: int, width: int, num_layers: int, local_only: bool = False):
     from diffusers import QwenImage21Transformer2DModel
     from diffusers.models.transformers.transformer_qwenimage21 import QwenImage21KVCache
 
     print("\n" + "=" * 96)
     print(f"  2. QWEN-IMAGE 2.1 DiT TRANSFORMER ({num_layers} layers, {height}x{width} -> {(height//16)*(width//16)} img tokens)")
     print("=" * 96)
-    cfg = QwenImage21Transformer2DModel.load_config(repo_id, subfolder="transformer")
+    cfg = QwenImage21Transformer2DModel.load_config(repo_id, subfolder="transformer", local_files_only=local_only)
     full_layers = cfg["num_layers"]
     cfg["num_layers"] = num_layers
 
@@ -209,15 +209,16 @@ def main():
     ap.add_argument("--height", type=int, default=1024)
     ap.add_argument("--width", type=int, default=1024)
     ap.add_argument("--layers", type=int, default=16, help="Number of DiT layers to instantiate (16 fits BF16+cache comfortably alongside VAE; 32 = full 7B)")
+    ap.add_argument("--local-only", action="store_true", help="Load configs from local HuggingFace cache only")
     args = ap.parse_args()
 
     print("=" * 96)
     print(f"  Qwen-Image 2.1 E2E RDNA 4 Engine Benchmark — {torch.cuda.get_device_name(0)}")
     print(f"  TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL={os.environ.get('TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL', '0')}")
     print("=" * 96)
-    bench_vae(args.repo, 512, 512)
-    bench_vae(args.repo, args.height, args.width)
-    bench_dit(args.repo, args.height, args.width, args.layers)
+    bench_vae(args.repo, 512, 512, local_only=args.local_only)
+    bench_vae(args.repo, args.height, args.width, local_only=args.local_only)
+    bench_dit(args.repo, args.height, args.width, args.layers, local_only=args.local_only)
     print("=" * 96)
 
 
