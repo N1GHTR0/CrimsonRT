@@ -55,11 +55,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", default="Qwen/Qwen-Image-2.1-Turbo")
     ap.add_argument("--cache-dir", default=os.path.expanduser("~/.cache/crimsonrt"))
+    ap.add_argument("--save-side-by-side", default="", help="Optional directory to save side-by-side BF16|FP8 PNGs")
     ap.add_argument("--local-only", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
     os.makedirs(args.cache_dir, exist_ok=True)
+    if args.save_side_by_side:
+        os.makedirs(args.save_side_by_side, exist_ok=True)
     te_fp8_path = os.path.join(args.cache_dir, "qwen_image_21_turbo_te_deepgemm_fp8.safetensors")
     dit_fp8_path = os.path.join(args.cache_dir, "qwen_image_21_turbo_dit_deepgemm_fp8.safetensors")
 
@@ -196,6 +199,11 @@ def main():
             ssim = compute_ssim(img_fp8, img_ref)
             psnrs.append(psnr)
             ssims.append(ssim)
+            if args.save_side_by_side:
+                from PIL import Image
+                sbs = np.concatenate([img_ref[..., :3], img_fp8[..., :3]], axis=1)
+                out_p = os.path.join(args.save_side_by_side, f"prompt_{i+1}_bf16_left_fp8_right.png")
+                Image.fromarray(sbs).save(out_p)
             print(f"  Prompt {i+1}: PSNR={psnr:5.2f} dB | SSIM={ssim:.5f}")
 
     print(

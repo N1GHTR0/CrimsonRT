@@ -9,4 +9,5 @@ dist/
 *.o
 *.out
 *.png
+eval_outputs/
 .DS_Store

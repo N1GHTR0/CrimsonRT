@@ -365,7 +365,7 @@ void adaln_quant_nvfp4_pertoken_reg_kernel(
     uint8_t*        __restrict__ scaleX,
     float*          __restrict__ scaleTok,
     int M, int K, float eps) {
-    __shared__ float sRed[8];
+    __shared__ float sMean[8], sVar[8], sMax[8];
     int m = blockIdx.x;
     if (m >= M) return;
     int wid  = threadIdx.x >> 5;
@@ -407,15 +407,15 @@ void adaln_quant_nvfp4_pertoken_reg_kernel(
     }
 
     float wsum = wave32_sum(lsum);
-    if (lane == 0) sRed[wid] = wsum;
+    if (lane == 0) sMean[wid] = wsum;
     __syncthreads();
     if (wid == 0) {
-        float t = (lane < 8) ? sRed[lane] : 0.0f;
+        float t = (lane < 8) ? sMean[lane] : 0.0f;
         t = wave32_sum(t);
-        if (lane == 0) sRed[0] = t / (float)K;
+        if (lane == 0) sMean[0] = t / (float)K;
     }
     __syncthreads();
-    float mean = sRed[0];
+    float mean = sMean[0];
 
     float lvar = 0.0f;
     #pragma unroll
@@ -428,15 +428,15 @@ void adaln_quant_nvfp4_pertoken_reg_kernel(
         }
     }
     float wvar = wave32_sum(lvar);
-    if (lane == 0) sRed[wid] = wvar;
+    if (lane == 0) sVar[wid] = wvar;
     __syncthreads();
     if (wid == 0) {
-        float t = (lane < 8) ? sRed[lane] : 0.0f;
+        float t = (lane < 8) ? sVar[lane] : 0.0f;
         t = wave32_sum(t);
-        if (lane == 0) sRed[0] = rsqrtf(t / (float)K + eps);
+        if (lane == 0) sVar[0] = rsqrtf(t / (float)K + eps);
     }
     __syncthreads();
-    float inv_std = sRed[0];
+    float inv_std = sVar[0];
 
     float lmax = 0.0f;
     #pragma unroll
@@ -455,15 +455,15 @@ void adaln_quant_nvfp4_pertoken_reg_kernel(
         lmax = fmaxf(lmax, cm);
     }
     float wmax = wave32_max(lmax);
-    if (lane == 0) sRed[wid] = wmax;
+    if (lane == 0) sMax[wid] = wmax;
     __syncthreads();
     if (wid == 0) {
-        float t = (lane < 8) ? sRed[lane] : 0.0f;
+        float t = (lane < 8) ? sMax[lane] : 0.0f;
         t = wave32_max(t);
-        if (lane == 0) sRed[0] = fmaxf(t / (6.0f * 256.0f), 1e-6f);
+        if (lane == 0) sMax[0] = fmaxf(t / (6.0f * 256.0f), 1e-6f);
     }
     __syncthreads();
-    float tok_gs = sRed[0];
+    float tok_gs = sMax[0];
     if (threadIdx.x == 0) scaleTok[m] = tok_gs;
 
     uint8_t* dst_fp4 = X_fp4  + (size_t)m * (K >> 1);
@@ -564,7 +564,7 @@ void adaln_quant_1x128_fp8_reg_kernel(
     uint8_t*        __restrict__ X_fp8,   // [M, K] FP8
     float*          __restrict__ scaleX,  // [K/128, M] FP32
     int M, int K, float eps) {
-    __shared__ float sRed[8];
+    __shared__ float sMean[8], sVar[8];
     int m    = blockIdx.x;
     if (m >= M) return;
     int wid  = threadIdx.x >> 5;
@@ -608,15 +608,15 @@ void adaln_quant_1x128_fp8_reg_kernel(
 
     // 1. Exact mean reduction across K
     float wsum = wave32_sum(lsum);
-    if (lane == 0) sRed[wid] = wsum;
+    if (lane == 0) sMean[wid] = wsum;
     __syncthreads();
     if (wid == 0) {
-        float t = (lane < 8) ? sRed[lane] : 0.0f;
+        float t = (lane < 8) ? sMean[lane] : 0.0f;
         t = wave32_sum(t);
-        if (lane == 0) sRed[0] = t / (float)K;
+        if (lane == 0) sMean[0] = t / (float)K;
     }
     __syncthreads();
-    float mean = sRed[0];
+    float mean = sMean[0];
 
     // 2. Exact centered variance in registers (0 extra DRAM reads!)
     float lvar = 0.0f;
@@ -630,15 +630,15 @@ void adaln_quant_1x128_fp8_reg_kernel(
         }
     }
     float wvar = wave32_sum(lvar);
-    if (lane == 0) sRed[wid] = wvar;
+    if (lane == 0) sVar[wid] = wvar;
     __syncthreads();
     if (wid == 0) {
-        float t = (lane < 8) ? sRed[lane] : 0.0f;
+        float t = (lane < 8) ? sVar[lane] : 0.0f;
         t = wave32_sum(t);
-        if (lane == 0) sRed[0] = rsqrtf(t / (float)K + eps);
+        if (lane == 0) sVar[0] = rsqrtf(t / (float)K + eps);
     }
     __syncthreads();
-    float inv_std = sRed[0];
+    float inv_std = sVar[0];
 
     // 3. Modulate by (1 + scale) + 1x128 dynamic FP8 quant directly from registers!
     #pragma unroll
