@@ -8,8 +8,13 @@ import torch
 from torch.utils.cpp_extension import include_paths, library_paths
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC  = os.path.join(ROOT, "csrc", "rdna4_ops.hip")
-OUT  = os.path.join(ROOT, "python", "rdna4_kernels", f"_rdna4_ops{sysconfig.get_config_var('EXT_SUFFIX')}")
+EXTENSIONS = {"_rdna4_ops": "rdna4_ops.hip", "_int8_ops": "int8_ops.hip"}
+
+
+def default_out(name: str) -> str:
+    return os.path.join(ROOT, "python", "rdna4_kernels", f"{name}{sysconfig.get_config_var('EXT_SUFFIX')}")
+
+
 def detect_rdna4_arch() -> str:
     env_arch = os.environ.get("RDNA4_GPU_TARGET") or os.environ.get("PYTORCH_ROCM_ARCH")
     if env_arch:
@@ -26,7 +31,8 @@ def detect_rdna4_arch() -> str:
 
 ARCH = detect_rdna4_arch()
 
-def build(out_path: str = OUT):
+def build(out_path: str = None, name: str = "_rdna4_ops"):
+    out_path = out_path or default_out(name)
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     incs = [os.path.join(ROOT, "include"), sysconfig.get_path("include")] + include_paths()
     libs = library_paths()
@@ -39,12 +45,12 @@ def build(out_path: str = OUT):
         "-D__HIP_PLATFORM_AMD__=1",
         "-DUSE_ROCM=1",
         f"-D_GLIBCXX_USE_CXX11_ABI={abi}",
-        "-DTORCH_EXTENSION_NAME=_rdna4_ops",
+        f"-DTORCH_EXTENSION_NAME={name}",
         "-Rpass-analysis=kernel-resource-usage",
     ]
     for p in incs:
         cmd.append(f"-I{p}")
-    cmd.append(SRC)
+    cmd.append(os.path.join(ROOT, "csrc", EXTENSIONS[name]))
     for p in libs:
         cmd.append(f"-L{p}")
         cmd.append(f"-Wl,-rpath,{p}")
@@ -74,4 +80,5 @@ def build(out_path: str = OUT):
     return out_path
 
 if __name__ == "__main__":
-    build()
+    for ext in sys.argv[1:] or EXTENSIONS:
+        build(name=ext)

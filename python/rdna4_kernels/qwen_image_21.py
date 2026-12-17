@@ -643,6 +643,12 @@ def optimize_qwen_image_21_transformer(
             skip_modules=("proj_out", "img_in", "time_text_embed", "norm_out", "timestep_embedder"),
             materialize=materialize,
         )
+    elif mode == "int8":
+        if not materialize:
+            raise ValueError("pre-quantized files are not supported for mode='int8' yet")
+        from .int8 import convert_transformer_int8
+        blocks = convert_transformer_int8(transformer)
+        stats.update(fused_swiglu=blocks, quantized_linear=6 * blocks, sage_attn=0, int8_attn=blocks)
     elif mode == "nvfp4":
         if fuse_swiglu:
             for name, mod in list(transformer.named_modules()):

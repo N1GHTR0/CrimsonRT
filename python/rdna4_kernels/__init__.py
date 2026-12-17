@@ -27,6 +27,7 @@ from .qwen_image_21 import (
     save_quantized_qwen_image_21_text_encoder,
     load_quantized_qwen_image_21_text_encoder,
 )
+from .int8 import Int8Linear, int8_attention, pack_int8_weight, convert_transformer_int8
 from .inkling2 import (
     RDNA4Inkling2NVFP4MoE,
     RDNA4Inkling2MXFP8MoE,
@@ -112,6 +113,10 @@ __all__ = [
     "optimize_qwen_image_21_text_encoder",
     "save_quantized_qwen_image_21_text_encoder",
     "load_quantized_qwen_image_21_text_encoder",
+    "Int8Linear",
+    "int8_attention",
+    "pack_int8_weight",
+    "convert_transformer_int8",
     "RDNA4Inkling2NVFP4MoE",
     "RDNA4Inkling2MXFP8MoE",
     "inkling2_logical_layer_schedule",

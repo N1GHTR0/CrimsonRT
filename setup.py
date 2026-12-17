@@ -1,4 +1,4 @@
-"""Setuptools build hook that compiles the zero-spill _rdna4_ops HIP/ROCm extension via hipcc."""
+"""Setuptools build hook that compiles the _rdna4_ops and _int8_ops HIP/ROCm extensions via hipcc."""
 import os
 import sys
 from setuptools import Extension, setup
@@ -17,10 +17,10 @@ class _HIPBuildExt(build_ext):
         import build_ext as rdna4_builder
 
         out_path = os.path.abspath(self.get_ext_fullpath(ext.name))
-        rdna4_builder.build(out_path=out_path)
+        rdna4_builder.build(out_path=out_path, name=ext.name.split(".")[-1])
 
 
 setup(
-    ext_modules=[_HIPExtension("rdna4_kernels._rdna4_ops")],
+    ext_modules=[_HIPExtension("rdna4_kernels._rdna4_ops"), _HIPExtension("rdna4_kernels._int8_ops")],
     cmdclass={"build_ext": _HIPBuildExt},
 )
