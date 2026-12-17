@@ -30,7 +30,7 @@ def main():
     ap.add_argument("--height", type=int, default=1024)
     ap.add_argument("--steps", type=int, default=8)
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--mode", default="deepgemm_fp8", choices=["deepgemm_fp8", "nvfp4"])
+    ap.add_argument("--mode", default="deepgemm_fp8", choices=["deepgemm_fp8", "nvfp4", "int8"])
     ap.add_argument("--vae-dtype", default="bfloat16", choices=["bfloat16", "float16"])
     ap.add_argument("--fp8-text-encoder", action="store_true", help="Run DeepGEMM FP8 text_encoder on GPU (~9.5 GB VRAM) then free before DiT")
     ap.add_argument("--quantized-te", default="", help="Path to pre-quantized FP8 text_encoder .safetensors (auto-enables GPU FP8 TE)")

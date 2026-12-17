@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.3.0] — unreleased
+
+INT8 engine for Qwen-Image 2.1, measured against ComfyUI on **AMD Radeon RX 9060 XT 16 GB (`gfx1200`)**.
+
+### Added
+- **`mode="int8"`** (`python/rdna4_kernels/int8.py`): 8 steps at 1024×1024 in 4.64 s, against 7.63 s with `deepgemm_fp8` (1.64×) and 5.97 s with ComfyUI + comfy-kitchen INT8 (1.29×). Mean per-step error vs BF16 0.0100, against 0.0210 and 0.0103. Peak VRAM 7.73 GB instead of 12.30 GB.
+- **L18 `18_int8_fused_gemm.hpp`:** INT8 + Hadamard-256 GEMM with SwiGLU, the gated residual, or QK-norm + RoPE + quantized Q/K/V in the epilogue.
+- **L19 `19_int8_transposed_attention.hpp`:** attention on K @ Q^T. V is Hadamard-rotated with one scale per 64 tokens, text tokens get one scale each. With per-channel INT8 V, near-zero attention-sink values in the text caused 15 % output error in block 0.
+- The first denoising step runs the text prefix apart from the image, so the image uses the fused path (1392 ms → 608 ms against the FP8 engine).
+- `benchmarks/comfyui`: same-input comparison with ComfyUI, with a per-step error that does not depend on how trajectories diverge. `python/rdna4_kernels/test_int8.py`: accuracy, edge shapes, sinks, determinism.
+- `THIRD_PARTY_NOTICES.md`: L18 and L19 adapt code from comfy-kitchen (Apache-2.0).
+
+### Corrected
+- The LDS race fixed in `dff066c` affected **v0.1.0–v0.1.2**. An independent run of the old kernels gave a different result in 1 of 6 pipeline runs (latent relative L2 0.0755); with the fix 6 of 6 were identical.
+- The `2.2–2.6×` SageAttention speedups are against our own FlashAttention-2, not PyTorch. The README now gives the AOTriton comparison next to them.
+- README Section 1 was recorded at `441d6be`, before the race fix. A new log from clean `21d62f6` is in `benchmarks/results/rx9060xt_gfx1200_qwen21_e2e_21d62f6.txt`; the 8-layer DiT and VAE timings agree within 1 %.
+- The test machine has a SATA SSD, not NVMe.
+
+### Not yet supported
+- Pre-quantized files for `mode="int8"`: the BF16 model is converted at every start, DiT + VAE setup took 71 s in one run.
+- Only text-to-image at 1024×1024 has been measured.
+
 ## [0.2.0] — 2026-12-16
 
 First-image startup latency reduction, bit-exact determinism fix, and opt-in FP8 GPU text encoder on **AMD Radeon RX 9060 XT 16 GB (`gfx1200`)**.

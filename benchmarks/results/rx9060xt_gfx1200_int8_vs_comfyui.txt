@@ -1,0 +1,51 @@
+CrimsonRT INT8 engine vs ComfyUI, Qwen-Image-2.1-Turbo 1024x1024, 8 steps, CFG 1, transformer only
+Date: 2026-12-17T14:24:29Z | Commit: 288e202 (clean)
+GPU: RX 9060 XT 16 GB (gfx1200) | PyTorch 2.13.0+rocm7.1 | diffusers 0.44.0.dev0
+ComfyUI d01a947 | comfy-kitchen 0.2.44 ab8e3cb, HIP backend built with ROCm's clang 21
+
+--- round 1
+SPEED CrimsonRT int8: 8 steps 4.640 s [4.639-4.646] | first step 608 ms, other steps 576.1 ms | peak 7.73 GB
+ERROR CrimsonRT int8: mean per-step relative L2 vs BF16 0.0100 | samurai 0.0107 0.0126 0.0121 0.0091 0.0083 0.0074 0.0079 0.0100 | portrait 0.0135 0.0117 0.0083 0.0069 0.0066 0.0068 0.0065 0.0086 | sign 0.0103 0.0168 0.0176 0.0142 0.0124 0.0107 0.0075 0.0091 | landscape 0.0103 0.0231 0.0104 0.0090 0.0079 0.0069 0.0071 0.0090 | drawing 0.0128 0.0109 0.0153 0.0071 0.0071 0.0065 0.0059 0.0070
+SPEED ComfyUI qwen_image_2.1_turbo_int8_convrot.safetensors --gpu-only: 8 steps 5.973 s [5.960-6.116] | first step 797 ms, other steps 739.1 ms | peak 7.72 GB
+ERROR ComfyUI qwen_image_2.1_turbo_int8_convrot.safetensors --gpu-only: mean per-step relative L2 vs BF16 0.0103 | samurai 0.0120 0.0132 0.0145 0.0096 0.0087 0.0077 0.0080 0.0093 | portrait 0.0176 0.0287 0.0095 0.0075 0.0073 0.0068 0.0065 0.0087 | sign 0.0161 0.0199 0.0156 0.0114 0.0101 0.0099 0.0080 0.0089 | landscape 0.0121 0.0099 0.0093 0.0086 0.0077 0.0072 0.0068 0.0088 | drawing 0.0125 0.0108 0.0095 0.0082 0.0070 0.0066 0.0056 0.0070
+--- round 2
+SPEED CrimsonRT int8: 8 steps 4.651 s [4.638-4.654] | first step 608 ms, other steps 577.0 ms | peak 7.73 GB
+ERROR CrimsonRT int8: mean per-step relative L2 vs BF16 0.0100 | samurai 0.0107 0.0126 0.0121 0.0091 0.0083 0.0074 0.0079 0.0100 | portrait 0.0135 0.0117 0.0083 0.0069 0.0066 0.0068 0.0065 0.0086 | sign 0.0103 0.0168 0.0176 0.0142 0.0124 0.0107 0.0075 0.0091 | landscape 0.0103 0.0231 0.0104 0.0090 0.0079 0.0069 0.0071 0.0090 | drawing 0.0128 0.0109 0.0153 0.0071 0.0071 0.0065 0.0059 0.0070
+SPEED ComfyUI qwen_image_2.1_turbo_int8_convrot.safetensors --gpu-only: 8 steps 5.981 s [5.969-5.992] | first step 800 ms, other steps 741.0 ms | peak 7.72 GB
+ERROR ComfyUI qwen_image_2.1_turbo_int8_convrot.safetensors --gpu-only: mean per-step relative L2 vs BF16 0.0103 | samurai 0.0120 0.0132 0.0145 0.0096 0.0087 0.0077 0.0080 0.0093 | portrait 0.0176 0.0287 0.0095 0.0075 0.0073 0.0068 0.0065 0.0087 | sign 0.0161 0.0199 0.0156 0.0114 0.0101 0.0099 0.0080 0.0089 | landscape 0.0121 0.0099 0.0093 0.0086 0.0077 0.0072 0.0068 0.0088 | drawing 0.0125 0.0108 0.0095 0.0082 0.0070 0.0066 0.0056 0.0070
+--- round 3
+SPEED CrimsonRT int8: 8 steps 4.627 s [4.597-4.630] | first step 605 ms, other steps 573.7 ms | peak 7.73 GB
+ERROR CrimsonRT int8: mean per-step relative L2 vs BF16 0.0100 | samurai 0.0107 0.0126 0.0121 0.0091 0.0083 0.0074 0.0079 0.0100 | portrait 0.0135 0.0117 0.0083 0.0069 0.0066 0.0068 0.0065 0.0086 | sign 0.0103 0.0168 0.0176 0.0142 0.0124 0.0107 0.0075 0.0091 | landscape 0.0103 0.0231 0.0104 0.0090 0.0079 0.0069 0.0071 0.0090 | drawing 0.0128 0.0109 0.0153 0.0071 0.0071 0.0065 0.0059 0.0070
+SPEED ComfyUI qwen_image_2.1_turbo_int8_convrot.safetensors --gpu-only: 8 steps 5.939 s [5.933-5.947] | first step 794 ms, other steps 737.6 ms | peak 7.72 GB
+ERROR ComfyUI qwen_image_2.1_turbo_int8_convrot.safetensors --gpu-only: mean per-step relative L2 vs BF16 0.0103 | samurai 0.0120 0.0132 0.0145 0.0096 0.0087 0.0077 0.0080 0.0093 | portrait 0.0176 0.0287 0.0095 0.0075 0.0073 0.0068 0.0065 0.0087 | sign 0.0161 0.0199 0.0156 0.0114 0.0101 0.0099 0.0080 0.0089 | landscape 0.0121 0.0099 0.0093 0.0086 0.0077 0.0072 0.0068 0.0088 | drawing 0.0125 0.0108 0.0095 0.0082 0.0070 0.0066 0.0056 0.0070
+--- previous default engine
+SPEED CrimsonRT deepgemm_fp8: 8 steps 7.627 s [7.625-7.633] | first step 1392 ms, other steps 890.1 ms | peak 12.30 GB
+ERROR CrimsonRT deepgemm_fp8: mean per-step relative L2 vs BF16 0.0210 | samurai 0.0287 0.0246 0.0242 0.0208 0.0174 0.0146 0.0146 0.0180 | portrait 0.0304 0.0444 0.0185 0.0159 0.0154 0.0139 0.0134 0.0173 | sign 0.0316 0.0355 0.0394 0.0246 0.0224 0.0176 0.0137 0.0169 | landscape 0.0201 0.0246 0.0205 0.0178 0.0162 0.0126 0.0128 0.0169 | drawing 0.0331 0.0428 0.0202 0.0179 0.0149 0.0108 0.0112 0.0131
+--- unit tests (python/rdna4_kernels/test_int8.py)
+Linear
+  ok   M=1 N=256 K=256, outlier channels                          0.0103 (limit 0.02)
+  ok   M=257 N=256 K=256, outlier channels                        0.0097 (limit 0.02)
+  ok   M=1000 N=768 K=512, outlier channels                       0.0106 (limit 0.02)
+  ok   M=300 N=512 K=3840, outlier channels                       0.0129 (limit 0.02)
+  ok   M=4140 N=4096 K=4096, outlier channels                     0.0131 (limit 0.02)
+  ok   M=4096 N=4096 K=12288, outlier channels                    0.0139 (limit 0.02)
+Fused epilogues
+  ok   AdaLN + quantize, M=44                                     0.0088 (limit 0.02)
+  ok   GEMM + SwiGLU, M=44                                        0.0180 (limit 0.03)
+  ok   GEMM + gated residual, M=44                                0.0066 (limit 0.02)
+  ok   AdaLN + quantize, M=4096                                   0.0087 (limit 0.02)
+  ok   GEMM + SwiGLU, M=4096                                      0.0177 (limit 0.03)
+  ok   GEMM + gated residual, M=4096                              0.0065 (limit 0.02)
+QKV -> attention
+  ok   fused QKV + QK-norm + RoPE + attention                     0.0270 (limit 0.04)
+Attention
+  ok   S_q=1024 S_k=1024 text=0                                   0.0152 (limit 0.03)
+  ok   S_q=4096 S_k=4140 text=44                                  0.0151 (limit 0.03)
+  ok   S_q=300 S_k=77 text=77                                     0.0133 (limit 0.03)
+  ok   S_q=64 S_k=1 text=1                                        0.0071 (limit 0.03)
+  ok   S_q=129 S_k=1025 text=1025                                 0.0137 (limit 0.03)
+  ok   small-V attention sinks in the text                        0.0094 (limit 0.03)
+Determinism
+  ok   fused QKV: runs that differ, of 50                         0.0000 (limit 1)
+  ok   attention: runs that differ, of 100                        0.0000 (limit 1)
+ALL PASSED

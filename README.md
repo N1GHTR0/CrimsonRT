@@ -2,17 +2,17 @@
 
 [![Hardware](https://img.shields.io/badge/Tested%20On-RX%209060%20XT%2016GB%20(gfx1200)-red)]()
 [![ROCm](https://img.shields.io/badge/ROCm-7.1%2B%20%2F%20HIP%20C%2B%2B20-blue)]()
-[![Fusions](https://img.shields.io/badge/Kernel%20Fusions-17%20Levels%20(L01--L17b)-brightgreen)]()
-[![Release](https://img.shields.io/badge/Release-v0.2.0-orange)]()
+[![Fusions](https://img.shields.io/badge/Kernel%20Fusions-19%20Levels%20(L01--L19)-brightgreen)]()
+[![Release](https://img.shields.io/badge/Release-v0.3.0-orange)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**~2× faster per DiT step than PyTorch ROCm AOTriton FA2 — generating 1024×1024 `Qwen/Qwen-Image-2.1-Turbo` in 9.23–9.35 s warm GPU DiT + tiled BF16/L16b VAE (both resident on 16 GB RX 9060 XT, no DiT CPU offload), with pre-quantized safetensors & opt-in FP8 GPU text encoder cutting cold first-image wall-clock from ~94.6 s to 50.95 s.**
+**Qwen-Image-2.1-Turbo at 1024×1024 on an RX 9060 XT 16 GB: 8 denoising steps in 4.64 s with `mode="int8"`, 1.29× faster than ComfyUI with comfy-kitchen's INT8 kernels on the same card and inputs, at the same per-step error and peak VRAM (transformer only, text encoder and VAE not included).**
 
 **CrimsonRT** (`rdna4_kernels`) is a **header-only**, **zero-Triton** bare-metal HIP/ROCm C++20 kernel fusion library and PyTorch inference runtime focused on accelerating **Image & Video Diffusion models (DiT + VAE)** on **AMD RDNA 4**. It implements **block-scaled FP8 (`1×128 × 128×128` DeepGEMM)**, **per-token Four-Over-Six NVFP4 (`1×16`)**, **SageAttention-2++**, and full-block epilogue/mega-kernel fusions (`L13 → L12 → MLP → L16/L16b VAE`) that eliminate intermediate VRAM round-trips by aliasing GEMM LDS via `__shared__ union` and executing norms, RoPE, FWHT Hadamard rotations, SwiGLU, and quantization in Wave32 registers.
 
-- **Production Focus:** `Qwen-Image 2.1` / `Qwen-Image-2.1-Turbo` (Diffusers) — head-to-head benchmark vs `comfy-kitchen` HIP & `SageAttention-RDNA4` on `Qwen-Image 2.1` + `Z-Image-Turbo` next.
+- **Production Focus:** `Qwen-Image 2.1` / `Qwen-Image-2.1-Turbo` (Diffusers). `mode="int8"` is the fastest and most accurate engine here; `deepgemm_fp8` stays the default because only it and `nvfp4` support pre-quantized files so far.
 - **Experimental:** Bare-metal LLM & Sparse MoE decode kernels (`L07`, `L09`, `L10`, `L14`, `L17/L17b` `Inkling-2-Mini`) — see Section 7.
-- **Hardware Scope & Benchmark Provenance:** Measurements below were taken on **AMD Radeon RX 9060 XT 16 GB (`gfx1200`, ROCm 7.1/7.2)**. Sections 2–6 come directly from [benchmarks/results/rx9060xt_gfx1200.txt](benchmarks/results/rx9060xt_gfx1200.txt) (`Commit: 5e1cf96 (clean)`); Section 1 comes from [benchmarks/results/rx9060xt_gfx1200_qwen21_e2e.txt](benchmarks/results/rx9060xt_gfx1200_qwen21_e2e.txt) (`Commit: 441d6be (clean)`), except items explicitly marked **`(separate measurement)`** (`eval_qwen_image_21_turbo.py`, `run_inkling2.py`, and post-WAR-fix `dff066c` determinism/5-prompt check). `gfx1201` (RX 9070 / 9070 XT) targets the same Wave32 WMMA ISA (`RDNA4_GPU_TARGET=gfx1201`) but is **currently untested on silicon** — **have an RX 9070 / 9070 XT?** Run `./scripts/run_benchmarks.sh` and share your log in an Issue or PR!
+- **Hardware Scope & Benchmark Provenance:** Measurements below were taken on **AMD Radeon RX 9060 XT 16 GB (`gfx1200`, ROCm 7.1/7.2)**. Sections 2–6 come directly from [benchmarks/results/rx9060xt_gfx1200.txt](benchmarks/results/rx9060xt_gfx1200.txt) (`Commit: 5e1cf96 (clean)`); Section 0 comes from [benchmarks/results/rx9060xt_gfx1200_int8_vs_comfyui.txt](benchmarks/results/rx9060xt_gfx1200_int8_vs_comfyui.txt) (`Commit: 288e202 (clean)`), Section 1 from [benchmarks/results/rx9060xt_gfx1200_qwen21_e2e.txt](benchmarks/results/rx9060xt_gfx1200_qwen21_e2e.txt) (`Commit: 441d6be (clean)`), except items explicitly marked **`(separate measurement)`** (`eval_qwen_image_21_turbo.py`, `run_inkling2.py`, and post-WAR-fix `dff066c` determinism/5-prompt check). `gfx1201` (RX 9070 / 9070 XT) targets the same Wave32 WMMA ISA (`RDNA4_GPU_TARGET=gfx1201`) but is **currently untested on silicon** — **have an RX 9070 / 9070 XT?** Run `./scripts/run_benchmarks.sh` and share your log in an Issue or PR!
 
 ---
 
@@ -23,8 +23,9 @@
 | **PyTorch ROCm + AOTriton FA2** | General ROCm | AOTriton + rocBLAS | No | No | No | No | Baseline (`~1.75 s/step` on 7B DiT; BF16 DiT + VAE OOMs on 16 GB) |
 | **ROCm `CK` / `AITER`** | CDNA (`gfx942`/`950`) first | ASM (CDNA) + Triton (`gfx120x`) | Triton fallback | Experimental | No | CDNA-first | Consumer `gfx1200` is secondary target |
 | **`SageAttention-RDNA4` / PR #368** | `gfx1200` / `gfx1201` | HIP + Triton | No | No | Attention-only | No | Speeds up SDPA (`~1.5–3×`), typical E2E DiT step gain `~5–14%` |
+| **`comfy-kitchen` HIP + ComfyUI** | `gfx11` / `gfx12` | HIP C++ | No (per-tensor FP8; INT8 + Hadamard-256 instead) | Dequantize only | Per-kernel (AdaLN, RMS+RoPE, activation+quant) | No | `739 ms/step`, 5.97 s for 8 steps on the same card; wider model and op coverage than this repo |
 | **`deepseek-ai/DeepGEMM`** | NVIDIA `SM90`/`SM100` | CUDA / PTX (TMA) | CUDA-only | Blackwell-only | Partial | CUDA-only | Does not run on AMD |
-| **CrimsonRT (`v0.2.0`)** | **`gfx1200`** *(tested)* / `gfx1201` *(untested)* | **Pure HIP C++ (0 Triton)** | **`106.4 TFLOPS`** | **`~71 TFLOPS`** | **Full block** (`L13→L12→MLP→L16b`) | **`L17/L17b`** *(exp.)* | **`1.97×` vs AOTriton FA2**; **`9.23–9.35 s`** warm `1024²` DiT+tiled VAE (`13.02 GB` peak) |
+| **CrimsonRT (`v0.3.0`)** | **`gfx1200`** *(tested)* / `gfx1201` *(untested)* | **Pure HIP C++ (0 Triton)** | **`106.4 TFLOPS`** | **`~71 TFLOPS`** | **Full block** (`L18→L19→L18`, or `L13→L12→MLP`) | **`L17/L17b`** *(exp.)* | **`576 ms/step`**, **4.64 s** for 8 steps with `int8` (`7.73 GB` peak) |
 
 ---
 
@@ -52,8 +53,10 @@ CrimsonRT/
 │   ├── 15_gemv_decode.hpp                    # [L15] Decode GEMV (M=1..8, BF16 / DeepGEMM FP8 / NVFP4 + SwiGLU)
 │   ├── 16_vae_groupnorm_silu.hpp             # [L16/L16b] Fused FP16/BF16 VAE GroupNorm(G=32)+SiLU & Spatial RMSNorm+SiLU
 │   ├── 17_inkling2_moe_nvfp4_mxfp8.hpp       # [L17/L17b] Native Inkling-2-Mini NVFP4 (4/6) & MXFP8 (ue8m0) Direct + Grouped MoE
+│   ├── 18_int8_fused_gemm.hpp                # [L18] INT8+H256 GEMM; SwiGLU / residual / QK-norm+RoPE+quantized Q,K,V in the epilogue
+│   ├── 19_int8_transposed_attention.hpp      # [L19] INT8 attention on K @ Q^T, rotated V, per-token scales for text
 │   └── quant_ops.hpp                         # DeepGEMM FP8, Per-Token NVFP4 (4/6), FWHT, AdaLN-Quant & SwiGLU-Quant Ops
-├── csrc/rdna4_ops.hip                        # PyTorch C++/HIP Extension (_rdna4_ops)
+├── csrc/rdna4_ops.hip, int8_ops.hip          # PyTorch C++/HIP extensions (_rdna4_ops, _int8_ops)
 ├── python/
 │   ├── build_ext.py                          # Direct hipcc builder + kernel resource checker
 │   ├── bench_qwen_image_21.py                # End-to-End Qwen-Image 2.1 DiT + VAE benchmark
@@ -66,7 +69,7 @@ CrimsonRT/
 │   ├── run_benchmarks.sh                     # One-command runner for all 10 C++ benchmarks + PyTorch ops
 │   └── run_qwen_e2e_bench.sh                 # Reproducible Qwen-Image-2.1-Turbo E2E log collector
 ├── examples/                                 # Minimal runnable usage examples
-├── benchmarks/                               # Reproducible C++/HIP silicon benchmark suite + raw results/ logs
+├── benchmarks/                               # C++/HIP benchmark suite, comfyui/ comparison, raw results/ logs
 ├── CMakeLists.txt
 ├── pyproject.toml
 └── CHANGELOG.md
@@ -76,9 +79,27 @@ CrimsonRT/
 
 ## Silicon Benchmarks — AMD Radeon RX 9060 XT 16 GB (`gfx1200`)
 
-Sections 2–6 come directly from [benchmarks/results/rx9060xt_gfx1200.txt](benchmarks/results/rx9060xt_gfx1200.txt) (`5e1cf96 (clean)`). Section 1 comes from [benchmarks/results/rx9060xt_gfx1200_qwen21_e2e.txt](benchmarks/results/rx9060xt_gfx1200_qwen21_e2e.txt) (`441d6be (clean)`), with out-of-log evaluations explicitly tagged **`(separate measurement)`**.
+Sections 2–6 come directly from [benchmarks/results/rx9060xt_gfx1200.txt](benchmarks/results/rx9060xt_gfx1200.txt) (`5e1cf96 (clean)`). Section 0 comes from [benchmarks/results/rx9060xt_gfx1200_int8_vs_comfyui.txt](benchmarks/results/rx9060xt_gfx1200_int8_vs_comfyui.txt) (`Commit: 288e202 (clean)`), Section 1 from [benchmarks/results/rx9060xt_gfx1200_qwen21_e2e.txt](benchmarks/results/rx9060xt_gfx1200_qwen21_e2e.txt) (`441d6be (clean)`), with out-of-log evaluations explicitly tagged **`(separate measurement)`**.
 
-### 1. End-to-End `Qwen/Qwen-Image-2.1` & `Qwen/Qwen-Image-2.1-Turbo` (`1024×1024`)
+### 0. INT8 engine vs ComfyUI + comfy-kitchen (`Qwen-Image-2.1-Turbo`, `1024×1024`, 8 steps, CFG 1)
+
+Same card, prompt embeddings, noise and sigma schedule. Transformer only. Each round is the median of five warm runs, the engines alternate, and the table shows the median of three rounds. Reproduce with [benchmarks/comfyui](benchmarks/comfyui).
+
+| | CrimsonRT `int8` | ComfyUI `d01a947` + comfy-kitchen `0.2.44` INT8 | CrimsonRT `deepgemm_fp8` |
+|---|---:|---:|---:|
+| 8 steps (range over rounds) | **4.64 s** (4.63–4.65) | 5.97 s (5.94–5.98) | 7.63 s |
+| First step | **608 ms** | 797 ms | 1392 ms |
+| Other steps | **576 ms** | 739 ms | 890 ms |
+| Peak VRAM | 7.73 GB | 7.72 GB | 12.30 GB |
+| Mean per-step error vs BF16 | 0.0100 | 0.0103 | 0.0210 |
+
+- **Error** is the relative L2 distance to the BF16 velocity when every step starts from the BF16 trajectory, averaged over 5 prompts × 8 steps. ComfyUI's own BF16 model scores 0.0055 in this test *(separate measurement)*, which is the floor. PSNR of final images is not used: tiny early differences can lead to a different, equally good picture.
+- **Where the speed comes from:** single kernels are on par with comfy-kitchen. The gain is from fusion: Q, K and V leave the GEMM as quantized attention operands, and SwiGLU and the residual run in the epilogue.
+- **Settings:** ComfyUI ran with `--gpu-only`, called from Python without its server. The default settings, `--highvram`, `--enable-dynamic-vram` and `--use-ck-attention` were no faster. Its official INT8 model keeps BF16 attention in block 0.
+- **Scope:** measured for text-to-image at 1024×1024 only. Reference images, padded batches and token counts that are not a multiple of 64 use a slower path. The engine is compiled for hidden size 4096 with 128-dim heads.
+- **Credit:** the INT8 format, the GEMM schedule and the transposed attention are adapted from comfy-kitchen, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+### 1. End-to-End `Qwen/Qwen-Image-2.1` & `Qwen/Qwen-Image-2.1-Turbo` (`1024×1024`, FP8 / NVFP4 engines)
 
 *(PyTorch `2.13.0+rocm7.1`, Diffusers `0.44.0.dev0`, RX 9060 XT 16 GB. Running CPU `encode_prompt` repeatedly shows `#1 = 39.8–42.4 s` is `~30 s` lazy mmap disk paging + `8.4–10.4 s` pure CPU compute (`#2–#5`).)*
 
@@ -86,7 +107,7 @@ Sections 2–6 come directly from [benchmarks/results/rx9060xt_gfx1200.txt](benc
 |---|---|---|---|---|
 | **AOTriton BF16 DiT vs CrimsonRT (`bench_qwen_image_21.py --layers 8`)** | `441.97 ms` (8L) / `1767.9 ms/step` *(32L est., AOTriton FA2)* | **`224.44 ms`** (8L) / **`897.7 ms/step`** *(32L est., DeepFP8+L13+L12+MLP)* | **`1.97×`** vs AOTriton | `2.02 GB` vs `3.84 GB` (8L), `Cos 0.99999` (random weights) |
 | **First-Image Cold Wall-Clock — BEFORE (CPU BF16 TE + online FP8 DiT)** | `~94.6 s` cold disk *(v0.1.2)* / `78.53 s` partial OS cache *(TE `25.1 s` + DiT/VAE `40.4 s` + GPU `12.8 s`)* | — | Baseline | `7.83 GB` resident / `13.02 GB` peak VRAM; `9.35 s` warm GPU DiT+VAE |
-| **First-Image — AFTER Step 1 (CPU BF16 TE + pre-quantized FP8 DiT `.safetensors`)** | `40.37 s` online DiT+VAE setup | **`18.10 s`** cold NVMe (`5.59 s` OS-cached) DiT+VAE setup · **`73.79 s`** total *(w/ `42.5 s` cold CPU TE)* | `2.2×–3.4×` faster DiT load | **Bit-exact** vs online DiT (`torch.equal=True, max_abs=0.0` after `dff066c` WAR fix, *separate measurement*) |
+| **First-Image — AFTER Step 1 (CPU BF16 TE + pre-quantized FP8 DiT `.safetensors`)** | `40.37 s` online DiT+VAE setup | **`18.10 s`** cold SATA SSD (`5.59 s` OS-cached) DiT+VAE setup · **`73.79 s`** total *(w/ `42.5 s` cold CPU TE)* | `2.2×–3.4×` faster DiT load | **Bit-exact** vs online DiT (`torch.equal=True, max_abs=0.0` after `dff066c` WAR fix, *separate measurement*) |
 | **First-Image — AFTER Step 2 (Opt-in Pre-quantized FP8 GPU TE + pre-quantized FP8 DiT)** | `~94.6 s` cold baseline | **`50.95 s`** cold total *(GPU FP8 TE load `23.20 s` + **GPU encode `1.09 s`** / `0.089 s` warm + DiT load `15.29 s` + GPU `11.20 s` cold / **`9.23 s`** warm)* | **`1.86×`** cold first image (`~95×` warm encode) | TE `9.54 GB` resident / `9.67 GB` peak; **opt-in only** (5-prompt vs BF16 TE: `24.49 dB` mean PSNR / `0.9144` SSIM, `min 20.00 dB`, *post-fix separate measurement*) |
 | **`Qwen-Image-2.1-Turbo` Low-VRAM (`nvfp4`, Per-Token `4/6` + H128 + tiled BF16/L16b VAE)** | `~15.0 s` *(AOTriton BF16 + FP16 VAE est.)*² | **`13.72 s`** warm / **`19.59 s`** cold GPU (`103.18 s` cold total w/ online quant) | Lower VRAM footprint | **`4.74 GB` resident / `9.87 GB` peak VRAM**; `16.26 dB` Latent SQNR, `0.8824 SSIM` *(separate measurement via `eval_qwen_image_21_turbo.py`)* |
 | **`AutoencoderKLQwenImage21` VAE `1024×1024` (untiled)** | `1117.6 ms` *(PyTorch FP16)* / `1125.8 ms` *(BF16)* / **OOM** *(GPU FP32)* | **`878.2 ms`** *(FP16 + 62× L16b; `11.74 GB` peak alone)* | **`1.27×`** vs PyTorch FP16 | Real photo latent: `889.3 ms`, **`63.12 dB PSNR` / `0.99976 SSIM`** vs CPU FP32 *(separate measurement via `eval_qwen_image_21_turbo.py`)* |
@@ -143,6 +164,8 @@ Sections 2–6 come directly from [benchmarks/results/rx9060xt_gfx1200.txt](benc
 | **INT8 QK (`+ K-Smooth + H128`) + PerCh FP8 V** | **`5.07%`** | **`25.90 dB`** | **`0.99871`** | **`4.21%`** | **`27.51 dB`** | **`0.99911`** |
 
 #### Speed vs Our BF16 FlashAttention-2 (`D = 128`, `>= 1.0 s` clock-settling warmup, 5× alternating-order trials, `median [min–max]`)
+
+> These ratios are against our own `L11`, with constant-filled inputs and without the Q/K/V quantization time. PyTorch's AOTriton BF16 attention is ~1.5× faster than `L11`; for a full call on random data (`H24 S4096`) `L12` takes 5.06 ms and AOTriton 5.43 ms. `L19` needs 2.47 ms and is also more accurate, so prefer `int8_attention` for non-causal attention *(separate measurement)*.
 
 | Config | BF16 FA2 (`L11`) | Sage INT8 + `64×1` BlkV | **Sage INT8 + PerChV** | Speedup vs FA2 (Med) | FP8 + PerChV |
 |---|---:|---:|---:|---:|---:|
@@ -232,7 +255,7 @@ del pipe_te; gc.collect()
 
 # 2. Load DiT + VAE only, optimize with CrimsonRT (defaults to BF16+L16b VAE), enable tiling, move to GPU
 pipe = QwenImage21Pipeline.from_pretrained(repo, text_encoder=None, dtype=torch.bfloat16)
-r4.optimize_qwen_image_21_pipeline(pipe, mode="deepgemm_fp8", use_sage_attn=True)
+r4.optimize_qwen_image_21_pipeline(pipe, mode="int8")  # or "deepgemm_fp8", "nvfp4"
 pipe.vae.enable_tiling()
 pipe.to("cuda")
 
@@ -261,4 +284,4 @@ rdna4::gemm_qk_rmsnorm_rope_hadamard_fp8<rdna4::RopeStyle::Interleaved, 128>(
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+MIT License, see [LICENSE](LICENSE). `18_int8_fused_gemm.hpp` and `19_int8_transposed_attention.hpp` also contain code adapted from comfy-kitchen under Apache-2.0, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

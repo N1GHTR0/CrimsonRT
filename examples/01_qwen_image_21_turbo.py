@@ -24,7 +24,7 @@ def main():
         "--prompt",
         default="A cinematic photograph of a neon-lit cyberpunk street in Tokyo after rain, 85mm lens",
     )
-    ap.add_argument("--mode", choices=["deepgemm_fp8", "nvfp4"], default="deepgemm_fp8")
+    ap.add_argument("--mode", choices=["deepgemm_fp8", "nvfp4", "int8"], default="deepgemm_fp8")
     ap.add_argument("--vae-dtype", choices=["bfloat16", "float16"], default="bfloat16")
     ap.add_argument("--out", default="output_qwen21_turbo.png")
     ap.add_argument("--seed", type=int, default=42)
