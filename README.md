@@ -68,6 +68,7 @@ CrimsonRT/
 ├── scripts/
 │   ├── run_benchmarks.sh                     # One-command runner for all 10 C++ benchmarks + PyTorch ops
 │   └── run_qwen_e2e_bench.sh                 # Reproducible Qwen-Image-2.1-Turbo E2E log collector
+├── custom_nodes/ComfyUI-CrimsonRT/           # ComfyUI node: Load Qwen-Image 2.1 (CrimsonRT INT8)
 ├── examples/                                 # Minimal runnable usage examples
 ├── benchmarks/                               # C++/HIP benchmark suite, comfyui/ comparison, raw results/ logs
 ├── CMakeLists.txt
@@ -97,6 +98,7 @@ Same card, prompt embeddings, noise and sigma schedule. Transformer only. Each r
 - **Where the speed comes from:** single kernels are on par with comfy-kitchen. The gain is from fusion: Q, K and V leave the GEMM as quantized attention operands, and SwiGLU and the residual run in the epilogue.
 - **Settings:** ComfyUI ran with `--gpu-only`, called from Python without its server. The default settings, `--highvram`, `--enable-dynamic-vram` and `--use-ck-attention` were no faster. Its official INT8 model keeps BF16 attention in block 0.
 - **Scope:** measured for text-to-image at 1024×1024 only. Reference images, padded batches and token counts that are not a multiple of 64 use a slower path. The engine is compiled for hidden size 4096 with 128-dim heads.
+- **ComfyUI:** the same engine is available as a node, see [custom_nodes/ComfyUI-CrimsonRT](custom_nodes/ComfyUI-CrimsonRT). Inside ComfyUI the transformer takes 4.6 s against 6.0 s; per image the whole graph takes 17.1 s against 17.8 s, because text encoding, model reloads and tiled VAE decoding dominate on 16 GB *(separate measurement)*.
 - **Credit:** the INT8 format, the GEMM schedule and the transposed attention are adapted from comfy-kitchen, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ### 1. End-to-End `Qwen/Qwen-Image-2.1` & `Qwen/Qwen-Image-2.1-Turbo` (`1024×1024`, FP8 / NVFP4 engines)

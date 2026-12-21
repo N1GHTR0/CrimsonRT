@@ -11,6 +11,7 @@ INT8 engine for Qwen-Image 2.1, measured against ComfyUI on **AMD Radeon RX 9060
 - The first denoising step runs the text prefix apart from the image, so the image uses the fused path (1392 ms → 608 ms against the FP8 engine).
 - `benchmarks/comfyui`: same-input comparison with ComfyUI, with a per-step error that does not depend on how trajectories diverge. `python/rdna4_kernels/test_int8.py`: accuracy, edge shapes, sinks, determinism.
 - `THIRD_PARTY_NOTICES.md`: L18 and L19 adapt code from comfy-kitchen (Apache-2.0).
+- **ComfyUI node** (`custom_nodes/ComfyUI-CrimsonRT`): `Load Qwen-Image 2.1 (CrimsonRT INT8)`. In ComfyUI the transformer takes 4.6 s for 8 steps against 6.0 s for ComfyUI's INT8 model, at the same per-step error (0.0103). The INT8 weights are cached in `models/crimsonrt` and load in about a second; ComfyUI accounts for them like any model. Per image the whole graph takes 17.1 s against 17.8 s on a 16 GB card, because text encoding, model reloads and tiled VAE decoding dominate.
 
 ### Corrected
 - The LDS race fixed in `dff066c` affected **v0.1.0–v0.1.2**. An independent run of the old kernels gave a different result in 1 of 6 pipeline runs (latent relative L2 0.0755); with the fix 6 of 6 were identical.
@@ -19,7 +20,7 @@ INT8 engine for Qwen-Image 2.1, measured against ComfyUI on **AMD Radeon RX 9060
 - The test machine has a SATA SSD, not NVMe.
 
 ### Not yet supported
-- Pre-quantized files for `mode="int8"`: the BF16 model is converted at every start, DiT + VAE setup took 71 s in one run.
+- Pre-quantized files for `mode="int8"` in the diffusers path: the BF16 model is converted at every start, DiT + VAE setup took 71 s in one run. The ComfyUI node caches its INT8 weights.
 - Only text-to-image at 1024×1024 has been measured.
 
 ## [0.2.0] — 2026-12-16

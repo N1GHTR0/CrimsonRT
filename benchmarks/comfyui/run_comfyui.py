@@ -1,12 +1,17 @@
 """Speed and per-step error of ComfyUI on the same inputs.
 
-Usage: run_comfyui.py <ComfyUI dir> <diffusion model file> [ComfyUI flags, e.g. --gpu-only]
+Usage: run_comfyui.py <ComfyUI dir> <diffusion model file> [--crimsonrt] [ComfyUI flags, e.g. --gpu-only]
+
+--crimsonrt loads the BF16 file through the CrimsonRT node (custom_nodes/ComfyUI-CrimsonRT) instead of ComfyUI's loader.
 """
+import importlib.util
 import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 comfy_dir, model_file, flags = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), sys.argv[3:]
+use_node = "--crimsonrt" in flags
+flags = [f for f in flags if f != "--crimsonrt"]
 sys.path[:0] = [comfy_dir, HERE]
 sys.argv = ["main.py"] + flags
 import comfy.options  # noqa: E402
@@ -20,7 +25,17 @@ from common import REF, rel_l2, report, sync_time, time_runs  # noqa: E402
 
 torch.set_grad_enabled(False)
 ref = torch.load(REF, weights_only=True)
-model = comfy.sd.load_diffusion_model(model_file)
+if use_node:
+    node_dir = os.path.join(HERE, "..", "..", "custom_nodes", "ComfyUI-CrimsonRT")
+    spec = importlib.util.spec_from_file_location("crimsonrt_nodes", os.path.join(node_dir, "__init__.py"), submodule_search_locations=[node_dir])
+    package = importlib.util.module_from_spec(spec)
+    sys.modules["crimsonrt_nodes"] = package
+    spec.loader.exec_module(package)
+    t0 = sync_time()
+    model = sys.modules["crimsonrt_nodes.qwen_image21"].load(model_file)
+    print(f"LOAD CrimsonRT node: {sync_time() - t0:.1f} s", flush=True)
+else:
+    model = comfy.sd.load_diffusion_model(model_file)
 net = model.model.diffusion_model
 forward, sigmas = net._forward, torch.tensor(ref["sigmas"], dtype=torch.float32)
 
@@ -59,4 +74,5 @@ for name, d in ref["prompts"].items():
 
     net._forward = forced
     run(name)
-report(f"ComfyUI {os.path.basename(model_file)} {' '.join(flags)}".strip(), timing, steps_ms, peak, errors)
+report(f"ComfyUI {'+ CrimsonRT node ' if use_node else ''}{os.path.basename(model_file)} {' '.join(flags)}".strip(), timing, steps_ms, peak, errors)
+print(f"MEMORY ComfyUI counts {model.model_size() / 1e9:.2f} GB for the model, {model.loaded_size() / 1e9:.2f} GB loaded", flush=True)
