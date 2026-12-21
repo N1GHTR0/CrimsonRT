@@ -1,8 +1,9 @@
 """Z-Image and Ming-Image (ComfyUI's lumina2 model with 128-dim heads) on the CrimsonRT INT8 engine.
 
-Fast path (plain text-to-image, any batch): each block is seven launches on the image tokens,
-  GEMM(QKV) + QK-norm + RoPE + INT8 -> attention -> GEMM -> post-norm residual + pre-norm + INT8
-  -> GEMM(w1, w3) + SwiGLU -> GEMM -> post-norm residual + next block's pre-norm + INT8
+Fast path (plain text-to-image, any size and batch), per block on the image tokens:
+  GEMM(Q, K) + QK-norm + RoPE + INT8 and GEMM(V) + INT8 -> attention -> INT8 -> GEMM
+  -> post-norm residual + pre-norm + INT8 -> GEMM(w1, w3) + SwiGLU -> INT8 -> GEMM
+  -> post-norm residual + the next block's pre-norm + INT8
 The few caption tokens take the same GEMMs and join the attention as a second operand with one scale per token.
 Everything else (reference images, ControlNet patches, tiling) runs ComfyUI's flow with INT8 linears.
 """

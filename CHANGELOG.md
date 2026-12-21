@@ -2,7 +2,7 @@
 
 ## [0.3.0] — unreleased
 
-INT8 engine for Qwen-Image 2.1, measured against ComfyUI on **AMD Radeon RX 9060 XT 16 GB (`gfx1200`)**.
+INT8 engine for Qwen-Image 2.1 and Z-Image, measured against ComfyUI on **AMD Radeon RX 9060 XT 16 GB (`gfx1200`)**.
 
 ### Added
 - **`mode="int8"`** (`python/rdna4_kernels/int8.py`): 8 steps at 1024×1024 in 4.64 s, against 7.63 s with `deepgemm_fp8` (1.64×) and 5.97 s with ComfyUI + comfy-kitchen INT8 (1.29×). Mean per-step error vs BF16 0.0100, against 0.0210 and 0.0103. Peak VRAM 7.73 GB instead of 12.30 GB.
@@ -12,6 +12,10 @@ INT8 engine for Qwen-Image 2.1, measured against ComfyUI on **AMD Radeon RX 9060
 - `benchmarks/comfyui`: same-input comparison with ComfyUI, with a per-step error that does not depend on how trajectories diverge. `python/rdna4_kernels/test_int8.py`: accuracy, edge shapes, sinks, determinism.
 - `THIRD_PARTY_NOTICES.md`: L18 and L19 adapt code from comfy-kitchen (Apache-2.0).
 - **ComfyUI node** (`custom_nodes/ComfyUI-CrimsonRT`): `Load Qwen-Image 2.1 (CrimsonRT INT8)`. In ComfyUI the transformer takes 4.6 s for 8 steps against 6.0 s for ComfyUI's INT8 model, at the same per-step error (0.0103). The INT8 weights are cached in `models/crimsonrt` and load in about a second; ComfyUI accounts for them like any model. Per image the whole graph takes 17.1 s against 17.8 s on a 16 GB card, because text encoding, model reloads and tiled VAE decoding dominate.
+- **Z-Image / Ming-Image engine and node** (`custom_nodes/ComfyUI-CrimsonRT/z_image.py`, `Load Z-Image / Ming-Image (CrimsonRT INT8)`): Z-Image-Turbo, 8 steps at 1024×1024 in 4.09 s against 6.14 s with ComfyUI's INT8 model (1.50×) and 10.3 s with BF16. Mean error vs BF16 0.0274 against 0.0264. Per image through ComfyUI's nodes 13.6–14.3 s against 15.2–16.2 s. Any resolution and batch size; reference images and ControlNet patches use the fallback path. Ming-Image 0.1 / 0.2 Design share the transformer and load through the same node, but have not been run.
+- **L18:** `int8_rms_quantize` (RMSNorm × per-channel factor → INT8) and `int8_resnorm_quantize` (post-norm residual in place, then the next pre-norm → INT8) for any width that is a multiple of 256. Between two GEMMs of a Z-Image block the hidden state is touched by one launch.
+- **L19:** text-key probabilities are 16 bits wide. With the V scale of each token folded in, 8 bits left the caption rows of Z-Image-Turbo 5.6 % off; now 1.1 %. Qwen-Image 2.1 is unchanged (0.0100).
+- `benchmarks/comfyui/replay.py`: records the model calls of a BF16 run and replays them on any model ComfyUI can load, with an optional FP32-arithmetic reference.
 
 ### Corrected
 - The LDS race fixed in `dff066c` affected **v0.1.0–v0.1.2**. An independent run of the old kernels gave a different result in 1 of 6 pipeline runs (latent relative L2 0.0755); with the fix 6 of 6 were identical.
@@ -21,7 +25,8 @@ INT8 engine for Qwen-Image 2.1, measured against ComfyUI on **AMD Radeon RX 9060
 
 ### Not yet supported
 - Pre-quantized files for `mode="int8"` in the diffusers path: the BF16 model is converted at every start, DiT + VAE setup took 71 s in one run. The ComfyUI node caches its INT8 weights.
-- Only text-to-image at 1024×1024 has been measured.
+- Only text-to-image at 1024×1024 has been measured for speed. Other sizes and batches of Z-Image were only checked against the fallback path.
+- LoRAs in the ComfyUI nodes.
 
 ## [0.2.0] — 2026-12-16
 

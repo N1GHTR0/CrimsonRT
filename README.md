@@ -10,7 +10,7 @@
 
 **CrimsonRT** (`rdna4_kernels`) is a **header-only**, **zero-Triton** bare-metal HIP/ROCm C++20 kernel fusion library and PyTorch inference runtime focused on accelerating **Image & Video Diffusion models (DiT + VAE)** on **AMD RDNA 4**. It implements **block-scaled FP8 (`1×128 × 128×128` DeepGEMM)**, **per-token Four-Over-Six NVFP4 (`1×16`)**, **SageAttention-2++**, and full-block epilogue/mega-kernel fusions (`L13 → L12 → MLP → L16/L16b VAE`) that eliminate intermediate VRAM round-trips by aliasing GEMM LDS via `__shared__ union` and executing norms, RoPE, FWHT Hadamard rotations, SwiGLU, and quantization in Wave32 registers.
 
-- **Production Focus:** `Qwen-Image 2.1` / `Qwen-Image-2.1-Turbo` (Diffusers). `mode="int8"` is the fastest and most accurate engine here; `deepgemm_fp8` stays the default because only it and `nvfp4` support pre-quantized files so far.
+- **Production Focus:** `Qwen-Image 2.1` / `Qwen-Image-2.1-Turbo` (Diffusers and ComfyUI) and `Z-Image-Turbo` (ComfyUI node, Section 0b). `mode="int8"` is the fastest and most accurate engine here; `deepgemm_fp8` stays the default because only it and `nvfp4` support pre-quantized files so far.
 - **Experimental:** Bare-metal LLM & Sparse MoE decode kernels (`L07`, `L09`, `L10`, `L14`, `L17/L17b` `Inkling-2-Mini`) — see Section 7.
 - **Hardware Scope & Benchmark Provenance:** Measurements below were taken on **AMD Radeon RX 9060 XT 16 GB (`gfx1200`, ROCm 7.1/7.2)**. Sections 2–6 come directly from [benchmarks/results/rx9060xt_gfx1200.txt](benchmarks/results/rx9060xt_gfx1200.txt) (`Commit: 5e1cf96 (clean)`); Section 0 comes from [benchmarks/results/rx9060xt_gfx1200_int8_vs_comfyui.txt](benchmarks/results/rx9060xt_gfx1200_int8_vs_comfyui.txt) (`Commit: 288e202 (clean)`), Section 1 from [benchmarks/results/rx9060xt_gfx1200_qwen21_e2e.txt](benchmarks/results/rx9060xt_gfx1200_qwen21_e2e.txt) (`Commit: 441d6be (clean)`), except items explicitly marked **`(separate measurement)`** (`eval_qwen_image_21_turbo.py`, `run_inkling2.py`, and post-WAR-fix `dff066c` determinism/5-prompt check). `gfx1201` (RX 9070 / 9070 XT) targets the same Wave32 WMMA ISA (`RDNA4_GPU_TARGET=gfx1201`) but is **currently untested on silicon** — **have an RX 9070 / 9070 XT?** Run `./scripts/run_benchmarks.sh` and share your log in an Issue or PR!
 
@@ -68,7 +68,7 @@ CrimsonRT/
 ├── scripts/
 │   ├── run_benchmarks.sh                     # One-command runner for all 10 C++ benchmarks + PyTorch ops
 │   └── run_qwen_e2e_bench.sh                 # Reproducible Qwen-Image-2.1-Turbo E2E log collector
-├── custom_nodes/ComfyUI-CrimsonRT/           # ComfyUI node: Load Qwen-Image 2.1 (CrimsonRT INT8)
+├── custom_nodes/ComfyUI-CrimsonRT/           # ComfyUI nodes: Qwen-Image 2.1 and Z-Image / Ming-Image on the INT8 engine
 ├── examples/                                 # Minimal runnable usage examples
 ├── benchmarks/                               # C++/HIP benchmark suite, comfyui/ comparison, raw results/ logs
 ├── CMakeLists.txt
@@ -97,9 +97,26 @@ Same card, prompt embeddings, noise and sigma schedule. Transformer only. Each r
 - **Error** is the relative L2 distance to the BF16 velocity when every step starts from the BF16 trajectory, averaged over 5 prompts × 8 steps. ComfyUI's own BF16 model scores 0.0055 in this test *(separate measurement)*, which is the floor. PSNR of final images is not used: tiny early differences can lead to a different, equally good picture.
 - **Where the speed comes from:** single kernels are on par with comfy-kitchen. The gain is from fusion: Q, K and V leave the GEMM as quantized attention operands, and SwiGLU and the residual run in the epilogue.
 - **Settings:** ComfyUI ran with `--gpu-only`, called from Python without its server. The default settings, `--highvram`, `--enable-dynamic-vram` and `--use-ck-attention` were no faster. Its official INT8 model keeps BF16 attention in block 0.
-- **Scope:** measured for text-to-image at 1024×1024 only. Reference images, padded batches and token counts that are not a multiple of 64 use a slower path. The engine is compiled for hidden size 4096 with 128-dim heads.
+- **Scope:** measured for text-to-image at 1024×1024 only. Reference images, padded batches and token counts that are not a multiple of 64 use a slower path. The diffusers engine is for hidden size 4096 with 128-dim heads; the kernels take any width that is a multiple of 256.
 - **ComfyUI:** the same engine is available as a node, see [custom_nodes/ComfyUI-CrimsonRT](custom_nodes/ComfyUI-CrimsonRT). Inside ComfyUI the transformer takes 4.6 s against 6.0 s; per image the whole graph takes 17.1 s against 17.8 s, because text encoding, model reloads and tiled VAE decoding dominate on 16 GB *(separate measurement)*.
 - **Credit:** the INT8 format, the GEMM schedule and the transposed attention are adapted from comfy-kitchen, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+### 0b. INT8 engine vs ComfyUI + comfy-kitchen (`Z-Image-Turbo`, `1024×1024`, 8 steps, CFG 1)
+
+Both run inside ComfyUI `d01a947` with `--gpu-only`; CrimsonRT is the node in [custom_nodes/ComfyUI-CrimsonRT](custom_nodes/ComfyUI-CrimsonRT). Transformer only, median of three alternating rounds, from [benchmarks/results/rx9060xt_gfx1200_zimage_vs_comfyui.txt](benchmarks/results/rx9060xt_gfx1200_zimage_vs_comfyui.txt) (`33dd910 (clean)`).
+
+| | CrimsonRT node | ComfyUI + comfy-kitchen `0.2.44` INT8 | ComfyUI BF16 |
+|---|---:|---:|---:|
+| 8 steps (range over rounds) | **4.09 s** (4.09–4.13) | 6.14 s (6.06–6.14) | 10.3 s |
+| Per step | **511 ms** | 767 ms | 1255 ms |
+| Peak VRAM | 6.82 GB | 6.82 GB | 13.01 GB |
+| Mean error vs BF16 (40 calls) | 0.0274 | 0.0264 | 0 |
+| Mean error vs FP32 arithmetic (16 calls) | 0.0334 | 0.0325 | 0.0166 |
+
+- **Speed:** 1.50× over ComfyUI's INT8 model, 2.5× over BF16.
+- **Error:** ComfyUI's INT8 model is about 4 % closer to the reference than this engine. Both are dominated by the INT8 linear layers: with exact attention this engine scores 0.0246 vs BF16 *(separate measurement)*. Z-Image is far more sensitive than Qwen-Image 2.1: BF16 itself is 0.0166 away from the same weights run in FP32.
+- **Whole graph per image** (text encode + KSampler + VAE decode through ComfyUI's nodes, files in the page cache): 13.6–14.3 s against 15.2–16.2 s with ComfyUI's INT8 model and 24.1 s with BF16 *(separate measurement)*. VAE decoding takes 6.7 s of that in all three.
+- **Ming-Image 0.1 / 0.2 Design** have the same transformer (width 3840, 30 heads, 30 layers) and load through the same node. They have not been run here.
 
 ### 1. End-to-End `Qwen/Qwen-Image-2.1` & `Qwen/Qwen-Image-2.1-Turbo` (`1024×1024`, FP8 / NVFP4 engines)
 
