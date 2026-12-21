@@ -45,6 +45,37 @@ TT adaln_quantize(T H, T scale, double eps) {
     rdna4::int8_adaln_quantize_k4096(bf(H), bf(scale), u8(A), fl(s), M, (float)eps, stream());
     return {A, s};
 }
+void check_f32(const T& x, int64_t n, const char* name) {
+    TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.scalar_type() == torch::kFloat32 && x.numel() == n, name,
+                " must be a contiguous FP32 tensor on the GPU with one value per channel");
+}
+TT rms_quantize(T H, T mul, double eps) {
+    check_bf16(H, "H");
+    const int64_t K = H.size(-1), M = H.numel() / K;
+    check_f32(mul, K, "mul");
+    auto [A, s] = new_act(H, M, K);
+    TORCH_CHECK(rdna4::int8_rms_quantize(bf(H), fl(mul), u8(A), fl(s), M, K, (float)eps, stream()),
+                "K must be a multiple of 256, at most 8192");
+    return {A, s};
+}
+std::vector<T> resnorm_quantize(T X, T D, T coef, Opt mul, double eps) {
+    check_bf16(X, "x");
+    check_bf16(D, "delta");
+    const int64_t K = X.size(-1), M = X.numel() / K;
+    TORCH_CHECK(D.numel() == X.numel(), "x and delta must have the same shape");
+    check_f32(coef, K, "coef");
+    std::vector<T> out;
+    if (mul) {
+        check_f32(*mul, K, "mul");
+        auto [A, s] = new_act(X, M, K);
+        out = {A, s};
+    }
+    TORCH_CHECK(
+        rdna4::int8_resnorm_quantize(bf(X), bf(D), fl(coef), mul ? fl(*mul) : nullptr, mul ? u8(out[0]) : nullptr,
+                                     mul ? fl(out[1]) : nullptr, M, K, (float)eps, stream()),
+        "K must be a multiple of 256, at most 8192");
+    return out;
+}
 T gemm(T A, T sA, T W, T sW, bool swiglu) {
     check_gemm(A, sA, W, sW);
     const int64_t M = sA.size(0), K = A.size(1), N = sW.size(0);
@@ -127,6 +158,9 @@ PYBIND11_MODULE(_int8_ops, m) {
     namespace py = pybind11;
     m.def("quantize_act", &quantize_act, py::arg("x"));
     m.def("adaln_quantize", &adaln_quantize, py::arg("h"), py::arg("scale"), py::arg("eps") = 1e-6);
+    m.def("rms_quantize", &rms_quantize, py::arg("h"), py::arg("mul"), py::arg("eps") = 1e-5);
+    m.def("resnorm_quantize", &resnorm_quantize, py::arg("x"), py::arg("delta"), py::arg("coef"),
+          py::arg("mul") = py::none(), py::arg("eps") = 1e-5);
     m.def("gemm", &gemm, py::arg("A"), py::arg("sA"), py::arg("W"), py::arg("sW"), py::arg("swiglu") = false);
     m.def("gemm_residual", &gemm_residual, py::arg("A"), py::arg("sA"), py::arg("W"), py::arg("sW"),
           py::arg("residual"), py::arg("gate"), py::arg("out") = py::none());

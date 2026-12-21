@@ -195,6 +195,110 @@ __global__ __launch_bounds__(256) void adaln_quantize_kernel(const uint16_t* __r
     quantize_row<P>(v, s2, A, sA, row, K);
 }
 
+__device__ __forceinline__ void load_f32x8(const float* p, float* g) {
+    const float4 a = *reinterpret_cast<const float4*>(p), b = *reinterpret_cast<const float4*>(p + 4);
+    g[0] = a.x, g[1] = a.y, g[2] = a.z, g[3] = a.w, g[4] = b.x, g[5] = b.y, g[6] = b.z, g[7] = b.w;
+}
+// Sum over the workgroup of a value every lane holds; s is 8 floats of LDS.
+__device__ __forceinline__ float row_sum(float a, float* s) {
+    a = wave_sum(a);
+    if ((threadIdx.x & 31) == 0) s[threadIdx.x >> 5] = a;
+    __syncthreads();
+    a = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; i++) a += s[i];
+    return a;
+}
+// RMSNorm(H) * mul -> H256 -> INT8. mul [K] FP32 holds the norm weight times (1 + scale). Any K = 256 * G, G <= 8 * P.
+template <int P>
+__global__ __launch_bounds__(256) void rms_quantize_kernel(const uint16_t* __restrict__ H,
+                                                           const float* __restrict__ mul, uint8_t* __restrict__ A,
+                                                           float* __restrict__ sA, int K, float eps) {
+    __shared__ float s0[8], s1[8];
+    const int row = blockIdx.x, wid = threadIdx.x >> 5, lane = threadIdx.x & 31, G = K / 256;
+    float v[P][8], a = 0.0f;
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+        const int g = wid + p * 8;
+        v4u x = {0, 0, 0, 0};
+        if (g < G) x = *reinterpret_cast<const v4u*>(H + (size_t)row * K + g * 256 + lane * 8);
+        unpack_bf16x8(x, v[p]);
+#pragma unroll
+        for (int i = 0; i < 8; i++) a = fmaf(v[p][i], v[p][i], a);
+    }
+    const float is = rsqrtf(row_sum(a, s0) / (float)K + eps);
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+        const int g = wid + p * 8;
+        if (g < G) {
+            float m[8];
+            load_f32x8(mul + g * 256 + lane * 8, m);
+#pragma unroll
+            for (int i = 0; i < 8; i++) v[p][i] *= is * m[i];
+        }
+        had256(v[p], lane);
+    }
+    quantize_row<P>(v, s1, A, sA, row, K);
+}
+// Post-norm residual, then the next pre-norm: X = X + coef * RMSNorm(D), stored as BF16 in place. With A given, also
+// RMSNorm(X) * mul -> H256 -> INT8 from the rounded X. coef [K] FP32 holds the norm weight times tanh(gate).
+template <int P>
+__global__ __launch_bounds__(256) void resnorm_quantize_kernel(uint16_t* __restrict__ X, const uint16_t* __restrict__ D,
+                                                               const float* __restrict__ coef,
+                                                               const float* __restrict__ mul, uint8_t* __restrict__ A,
+                                                               float* __restrict__ sA, int K, float eps) {
+    __shared__ float s0[8], s1[8], s2[8];
+    const int row = blockIdx.x, wid = threadIdx.x >> 5, lane = threadIdx.x & 31, G = K / 256;
+    float v[P][8], d[P][8], a = 0.0f;
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+        const int g = wid + p * 8;
+        v4u x = {0, 0, 0, 0};
+        if (g < G) x = *reinterpret_cast<const v4u*>(D + (size_t)row * K + g * 256 + lane * 8);
+        unpack_bf16x8(x, d[p]);
+#pragma unroll
+        for (int i = 0; i < 8; i++) a = fmaf(d[p][i], d[p][i], a);
+    }
+    float is = rsqrtf(row_sum(a, s0) / (float)K + eps);
+    a = 0.0f;
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+        const int g = wid + p * 8;
+#pragma unroll
+        for (int i = 0; i < 8; i++) v[p][i] = 0.0f;
+        if (g < G) {
+            uint16_t* xp = X + (size_t)row * K + g * 256 + lane * 8;
+            float c[8];
+            unpack_bf16x8(*reinterpret_cast<const v4u*>(xp), v[p]);
+            load_f32x8(coef + g * 256 + lane * 8, c);
+            uint16_t o[8];
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                o[i] = float_to_bf16_rn(fmaf(d[p][i] * is, c[i], v[p][i]));
+                v[p][i] = __uint_as_float((uint32_t)o[i] << 16);
+                a = fmaf(v[p][i], v[p][i], a);
+            }
+            v4u q;
+            __builtin_memcpy(&q, o, 16);
+            *reinterpret_cast<v4u*>(xp) = q;
+        }
+    }
+    if (!A) return;
+    is = rsqrtf(row_sum(a, s1) / (float)K + eps);
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+        const int g = wid + p * 8;
+        if (g < G) {
+            float m[8];
+            load_f32x8(mul + g * 256 + lane * 8, m);
+#pragma unroll
+            for (int i = 0; i < 8; i++) v[p][i] *= is * m[i];
+        }
+        had256(v[p], lane);
+    }
+    quantize_row<P>(v, s2, A, sA, row, K);
+}
+
 // 256x256x64 INT8 GEMM with the consumer fused into the epilogue. TR computes C^T = W @ A^T: a lane then owns one token
 // and eight adjacent output channels, so SwiGLU, QK-norm, RoPE and the Hadamard stay in registers. V keeps C = A @ W^T:
 // one channel and eight adjacent tokens, which is the transposed order attention reads. Only row sums and maxima cross
@@ -554,6 +658,34 @@ inline bool int8_quantize_act(const uint16_t* X, uint8_t* A, float* sA, int M, i
 inline void int8_adaln_quantize_k4096(const uint16_t* H, const uint16_t* scale, uint8_t* A, float* sA, int M, float eps,
                                       hipStream_t stream = 0) {
     int8::adaln_quantize_kernel<2><<<M, 256, 0, stream>>>(H, scale, A, sA, 4096, eps);
+}
+// RMSNorm(H) * mul -> INT8. H [M, K] BF16, mul [K] FP32. K must be a multiple of 256, at most 8192.
+inline bool int8_rms_quantize(const uint16_t* H, const float* mul, uint8_t* A, float* sA, int M, int K, float eps,
+                              hipStream_t stream = 0) {
+    if (K % 256 || K > 8192) return false;
+    switch ((K / 256 + 7) / 8) {
+#define RDNA4_Q(P)                                                                  \
+    case P:                                                                         \
+        int8::rms_quantize_kernel<P><<<M, 256, 0, stream>>>(H, mul, A, sA, K, eps); \
+        return true;
+        RDNA4_Q(1) RDNA4_Q(2) RDNA4_Q(3) RDNA4_Q(4)
+#undef RDNA4_Q
+    }
+    return false;
+}
+// X [M, K] BF16 += coef * RMSNorm(D) in place; with A given, RMSNorm(X) * mul -> INT8 as well (A, sA as above).
+inline bool int8_resnorm_quantize(uint16_t* X, const uint16_t* D, const float* coef, const float* mul, uint8_t* A,
+                                  float* sA, int M, int K, float eps, hipStream_t stream = 0) {
+    if (K % 256 || K > 8192) return false;
+    switch ((K / 256 + 7) / 8) {
+#define RDNA4_Q(P)                                                                               \
+    case P:                                                                                      \
+        int8::resnorm_quantize_kernel<P><<<M, 256, 0, stream>>>(X, D, coef, mul, A, sA, K, eps); \
+        return true;
+        RDNA4_Q(1) RDNA4_Q(2) RDNA4_Q(3) RDNA4_Q(4)
+#undef RDNA4_Q
+    }
+    return false;
 }
 // C [M, N] BF16
 inline void int8_gemm(const uint8_t* A, const float* sA, const uint8_t* W, const float* sW, uint16_t* C, int M, int N,

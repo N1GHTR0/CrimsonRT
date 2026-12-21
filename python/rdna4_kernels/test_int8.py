@@ -91,6 +91,32 @@ k[:, 5:7] += d * 1.2
 q, k, v = [t.bfloat16() for t in (q, k, v)]
 check("small-V attention sinks in the text", rel(int8_attention(q, k, v, 40), exact_attention(q, k, v)), 0.03)
 
+print("RMSNorm blocks with a post-norm residual (Z-Image), K = 3840 and widths that are not a multiple of 2048")
+
+
+def post_norm_checks(k, m):
+    h, d = randn(m, k, scale=3.0) * torch.rand(m, 1, device=D).bfloat16(), randn(m, k, scale=5.0)
+    mul, coef = torch.randn(k, device=D) * 0.5 + 1, torch.randn(k, device=D) * 0.3
+    check(f"RMSNorm * mul + quantize, M={m} K={k}", rel(unpack(*i8.rms_quantize(h, mul, 1e-5), m, k), F.rms_norm(h.float(), (k,), None, 1e-5) * mul), 0.02)
+    x, ref = h.clone(), (h.float() + coef * F.rms_norm(d.float(), (k,), None, 1e-5)).bfloat16()
+    a = i8.resnorm_quantize(x, d, coef, mul, 1e-5)
+    check(f"post-norm residual in place, M={m} K={k}", rel(x, ref), 1e-4)
+    check(f"next pre-norm + quantize from it, M={m} K={k}", rel(unpack(*a, m, k), F.rms_norm(x.float(), (k,), None, 1e-5) * mul), 0.02)
+    y = h.clone()
+    check(f"residual only: differs from the fused call, M={m} K={k}", float(len(i8.resnorm_quantize(y, d, coef, None, 1e-5)) + (not torch.equal(x, y))), 0.5)
+
+
+for size in ((3840, 4128), (3840, 33), (1024, 300), (4096, 256)):
+    post_norm_checks(*size)
+
+
+def wide_gemm_check():
+    x, w = randn(4128, 3840), randn(11520, 3840, scale=0.02)
+    check("GEMM M=4128 N=11520 K=3840", rel(Int8Linear(w)(x), x.float() @ w.float().T), 0.02)
+
+
+wide_gemm_check()
+
 print("Determinism")
 first = [t.clone() for t in p]
 runs = sum(any(not torch.equal(a, b) for a, b in zip(first, i8.gemm_qkv(*i8.quantize_act(x), *pack_int8_weight(torch.cat(ws[:2])), *pack_int8_weight(ws[2]), *norms, ang.cos(), ang.sin(), H))) for _ in range(50))

@@ -7,13 +7,13 @@
 // output is rescaled only when the maximum rises, and normalization uses the sum of the quantized probabilities.
 //
 // Changes made here:
-//   - V is rotated with a Hadamard and gets one scale per 64-token tile, folded into the tile's softmax scale. The
-//   output
-//     is rotated back in registers. No statistics over the whole sequence are needed.
+//   - V is rotated with a Hadamard and gets one scale per 64-token tile, folded into the tile's softmax scale.
+//     The output is rotated back in registers. No statistics over the whole sequence are needed.
 //   - Text keys are a separate operand with one V scale per token, folded into the score in the log2 domain.
-//   Attention-sink
-//     tokens have values far smaller than their neighbours; a shared scale rounds them away (15 % output error in
-//     block 0 of Qwen-Image-2.1-Turbo with per-channel scales, 0.9 % here).
+//     Attention-sink tokens have values far smaller than their neighbours; a shared scale rounds them away
+//     (15 % output error in block 0 of Qwen-Image-2.1-Turbo with per-channel scales, 0.9 % here).
+//   - Text probabilities are 16 bits wide, as two bytes that each go through the MMA. With the V scale folded in
+//     they span the range of those scales: at 8 bits the caption rows of Z-Image-Turbo were off by 5.6 %, now 1.1 %.
 //   - The next key tile is loaded while the current one is computed.
 // ============================================================================
 // SPDX-License-Identifier: MIT AND Apache-2.0
@@ -216,25 +216,37 @@ __global__ __launch_bounds__(256) void attention_kernel(const uint8_t* __restric
         }
         const float ts = __builtin_amdgcn_exp2f(tm - nm);
         m_run = nm;
-        v2i pf[4];
+        // Text: probabilities carry the V scale of their token, which spans two orders of magnitude inside one tile.
+        // They are kept at 16 bits, as a high and a low byte that each go through the MMA.
+        v2i pf[4], pl[TOK ? 4 : 1];
         uint32_t sum = 0;
         float fs = 0.0f;
 #pragma unroll
         for (int j = 0; j < 4; j++) {
-            uint32_t lo = 0, hi = 0;
+            uint32_t lo = 0, hi = 0, lo2 = 0, hi2 = 0;
 #pragma unroll
             for (int e = 0; e < 8; e++) {
-                const float p = __builtin_amdgcn_exp2f(TOK ? x[TOK ? j : 0][e] - tm : fmaf((float)s[j][e], ks[j], -tm));
-                if constexpr (TOK) fs = fmaf(rintf(p), ip[j * 16 + e], fs);
+                float p = __builtin_amdgcn_exp2f(TOK ? x[TOK ? j : 0][e] - tm : fmaf((float)s[j][e], ks[j], -tm));
+                if constexpr (TOK) {
+                    const float w = rintf(p * 256.0f);
+                    fs = fmaf(w, ip[j * 16 + e], fs);
+                    p = floorf(w * (1.0f / 256.0f));
+                    const float b = fmaf(p, -256.0f, w);
+                    if (e < 4)
+                        lo2 = __builtin_amdgcn_cvt_pk_u8_f32(b, e, lo2);
+                    else
+                        hi2 = __builtin_amdgcn_cvt_pk_u8_f32(b, e - 4, hi2);
+                }
                 if (e < 4)
                     lo = __builtin_amdgcn_cvt_pk_u8_f32(p, e, lo);
                 else
                     hi = __builtin_amdgcn_cvt_pk_u8_f32(p, e - 4, hi);
             }
             pf[j] = v2i{(int)lo, (int)hi};
+            if constexpr (TOK) pl[j] = v2i{(int)lo2, (int)hi2};
             if constexpr (!TOK) sum = __builtin_amdgcn_sad_u8(hi, 0, __builtin_amdgcn_sad_u8(lo, 0, sum));
         }
-        d_run = fmaf(TOK ? fs : (float)sum, ts, d_run);
+        d_run = fmaf(TOK ? fs * (1.0f / 256.0f) : (float)sum, ts, d_run);
         const float tv = TOK ? ts : ts * sV[(size_t)h * nimg + it];
 #pragma unroll
         for (int d = 0; d < 8; d++) {
@@ -245,9 +257,18 @@ __global__ __launch_bounds__(256) void attention_kernel(const uint8_t* __restric
                                                                      false, pf[j], o, false);
 #pragma unroll
             for (int e = 0; e < 8; e++) acc[d][e] = fmaf(__int_as_float(o[e]), tv, acc[d][e]);
+            if constexpr (TOK) {
+                o = init;
+#pragma unroll
+                for (int j = 0; j < 4; j++)
+                    o = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                        true, frag(lv + (d * 16 + r) * SV + j * 16 + h8), false, pl[j], o, false);
+#pragma unroll
+                for (int e = 0; e < 8; e++) acc[d][e] = fmaf(__int_as_float(o[e]), tv * (1.0f / 256.0f), acc[d][e]);
+            }
             if (d & 1) __builtin_amdgcn_sched_barrier(0);
         }
-        o_bias = fmaf(kF, tv, o_bias);
+        o_bias = fmaf(kF, TOK ? tv * (257.0f / 256.0f) : tv, o_bias);
         if (TOK || (it & 7) == 7 || it == nimg - 1) {
 #pragma unroll
             for (int d = 0; d < 8; d++)

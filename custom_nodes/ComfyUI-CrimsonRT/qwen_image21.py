@@ -4,17 +4,12 @@ Fast path (one image, plain text prompt): every stage of a block is fused, the t
 Everything else (reference images, CFG batches, patches, tiling) runs ComfyUI's own forward with INT8 linears.
 """
 import logging
-import os
 import re
 import types
 
 import comfy.ldm.qwen_image21.model as qwen
-import comfy.model_management as mm
 import comfy.quant_ops
 import comfy.sd
-import comfy.utils
-import folder_paths
-import safetensors.torch
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -23,32 +18,11 @@ from comfy.ldm.modules.attention import AttentionTensorContainer
 from rdna4_kernels import _int8_ops as i8
 from rdna4_kernels.int8 import pack_int8_weight
 
+from ._common import Int8Block, bf16 as _bf16, linear as _linear, conversion_device, read_cache, write_cache
+
 FORMAT = "crimsonrt-int8-h256-v2"
 BIG = re.compile(r"transformer_blocks\.\d+\.(attn\.(to_[qkv]|to_out\.0)|img_mlp\.(gate_up|out))\.weight$")  # replaced by the INT8 copies
 NAMES = ("qk_w", "qk_s", "v_w", "v_s", "out_w", "out_s", "gu_w", "gu_s", "down_w", "down_s", "q_norm", "k_norm")
-
-
-class Int8Block(nn.Module):
-    """INT8 weights of one block. They are parameters so that ComfyUI counts, loads and unloads them like any weight."""
-
-    def __init__(self, tensors):
-        super().__init__()
-        for name in NAMES:
-            setattr(self, name, nn.Parameter(tensors[name], requires_grad=False))
-
-    def on(self, device, *names):
-        out = [getattr(self, n) for n in names]
-        return [t if t.device == device else t.to(device) for t in out]  # only differs when ComfyUI offloaded the block
-
-
-def _bf16(x):
-    return x.to(torch.bfloat16).contiguous()
-
-
-def _linear(w, x, weight, scale, swiglu=False):
-    """x [..., K] -> [..., N] through the INT8 GEMM."""
-    ww, ss = w.on(x.device, weight, scale)
-    return i8.gemm(*i8.quantize_act(_bf16(x)), ww, ss, swiglu).view(*x.shape[:-1], -1).to(x.dtype)
 
 
 def _convert_block(blk, device):
@@ -64,41 +38,19 @@ def _convert_block(blk, device):
     out["gu_w"], out["gu_s"] = pack_int8_weight(torch.stack([gate.view(-1, 32, k), up.view(-1, 32, k)], 1).reshape(-1, k))
     out["down_w"], out["down_s"] = pack_int8_weight(get(mlp.out))
     out["q_norm"], out["k_norm"] = _bf16(attn.norm_q.weight.detach()), _bf16(attn.norm_k.weight.detach())
-    return {n: t.cpu() for n, t in out.items()}
-
-
-def _cache_file(path):
-    st = os.stat(path)
-    name = f"{os.path.splitext(os.path.basename(path))[0]}.{st.st_size}.int8.safetensors"
-    return os.path.join(folder_paths.models_dir, "crimsonrt", name), {"format": FORMAT, "source_size": str(st.st_size), "source_mtime": str(int(st.st_mtime))}
-
-
-class _Quiet(logging.Filter):
-    def filter(self, record):
-        return not str(record.msg).startswith("unet missing")
+    return {n: out[n].cpu() for n in NAMES}
 
 
 def _cached(path):
-    """(model without block weights, INT8 block weights) from the cache file, or None. The BF16 file is not read."""
-    cache, meta = _cache_file(path)
-    if not os.path.exists(cache):
+    """(model without block weights, INT8 block weights) from the cache file, or None."""
+    def gate_up(data, sd):  # ComfyUI reads the MLP width from this shape. A broadcast scalar has the shape without the 200 MB.
+        return {"transformer_blocks.0.img_mlp.gate_up.weight": torch.zeros(1, 1, dtype=torch.bfloat16).expand(int(data["gate_up_rows"]), sd["img_in.weight"].shape[0])}
+
+    found = read_cache(path, FORMAT, gate_up)
+    if found is None:
         return None
-    with safetensors.safe_open(cache, "pt") as f:
-        if f.metadata() != meta:
-            return None
-    logging.info(f"[CrimsonRT] loading {cache}")
-    data = comfy.utils.load_torch_file(cache)  # memory-mapped: read when ComfyUI moves the model to the GPU
-    sd = {k[6:]: v for k, v in data.items() if k.startswith("model.")}
-    # ComfyUI reads the MLP width from this shape. A broadcast scalar has the shape without the 200 MB.
-    sd["transformer_blocks.0.img_mlp.gate_up.weight"] = torch.zeros(1, 1, dtype=torch.bfloat16).expand(int(data["gate_up_rows"]), sd["img_in.weight"].shape[0])
-    quiet = _Quiet()
-    logging.getLogger().addFilter(quiet)  # the block weights are missing on purpose
-    try:
-        model = comfy.sd.load_diffusion_model_state_dict(sd, disable_dynamic=True)
-    finally:
-        logging.getLogger().removeFilter(quiet)
-    count = len(model.model.diffusion_model.transformer_blocks)
-    return model, [{n: data[f"int8.{i}.{n}"] for n in NAMES} for i in range(count)]
+    model, data = found
+    return model, [{n: data[f"int8.{i}.{n}"] for n in NAMES} for i in range(len(model.model.diffusion_model.transformer_blocks))]
 
 
 def _converted(path):
@@ -110,18 +62,12 @@ def _converted(path):
     first = net.transformer_blocks[0].attn.to_q
     if first.weight.dtype != torch.bfloat16 or first.weight.shape != (4096, 4096) or net.transformer_blocks[0].attn.heads != 32 or not net.transformer_blocks[0].img_mlp.fused:
         raise RuntimeError("CrimsonRT: pick the BF16 file of Qwen-Image 2.1 (not an INT8, FP8 or GGUF one)")
-    device = mm.get_torch_device()
-    mm.free_memory(4 * 1024 ** 3, device)
+    device = conversion_device()
     logging.info(f"[CrimsonRT] converting {len(net.transformer_blocks)} blocks to INT8 (one time)")
     blocks = [_convert_block(blk, device) for blk in net.transformer_blocks]
-    out = {f"model.{k}": v.detach().cpu().contiguous() for k, v in net.state_dict().items() if not BIG.search(k)}
-    out.update({f"int8.{i}.{n}": t for i, b in enumerate(blocks) for n, t in b.items()})
-    out["gate_up_rows"] = torch.tensor(net.transformer_blocks[0].img_mlp.gate_up.weight.shape[0])
-    cache, meta = _cache_file(path)
-    os.makedirs(os.path.dirname(cache), exist_ok=True)
-    safetensors.torch.save_file(out, cache + ".tmp", metadata=meta)
-    os.replace(cache + ".tmp", cache)
-    logging.info(f"[CrimsonRT] saved {cache}")
+    tensors = {f"int8.{i}.{n}": t for i, b in enumerate(blocks) for n, t in b.items()}
+    tensors["gate_up_rows"] = torch.tensor(net.transformer_blocks[0].img_mlp.gate_up.weight.shape[0])
+    write_cache(path, FORMAT, net, BIG, tensors)
     return model, blocks
 
 
